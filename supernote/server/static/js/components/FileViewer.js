@@ -2,8 +2,10 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { downloadFile, fetchDownloadUrl, searchFiles } from '../api/files.js';
 import {
     convertNoteToPng,
+    downloadPdfMarkPdf,
     exportNoteToPdf,
     fetchNoteMetadata,
+    fetchPdfMarkPdfUrl,
     fetchSummaries,
     fetchTranscript,
 } from '../api/notes.js';
@@ -114,10 +116,16 @@ export default {
         const showSidePanel = computed(() => {
             return (
                 fileCategory.value === 'note' ||
+                (fileCategory.value === 'pdf' && Boolean(props.file?.isPdfMarked)) ||
                 transcriptPages.value.length > 0 ||
                 realSummaries.value.length > 0
             );
         });
+        const canNavigatePages = computed(
+            () =>
+                pages.value.length > 0 ||
+                (fileCategory.value === 'pdf' && Boolean(props.file?.isPdfMarked)),
+        );
 
         const pageMetaByIndex = computed(() => {
             /** @type {Map<number, NotePageMeta>} */
@@ -194,6 +202,14 @@ export default {
          * @param {number} pageIndex
          */
         const handleSelectSidePanelPage = (pageIndex) => {
+            if (fileCategory.value === 'pdf' && props.file?.isPdfMarked) {
+                activePageIndex.value = pageIndex;
+                if (previewUrl.value) {
+                    previewUrl.value = `${previewUrl.value.split('#')[0]}#page=${pageIndex + 1}`;
+                }
+                isMobileSidePanelOpen.value = false;
+                return;
+            }
             scrollToCanvasPage(pageIndex);
             scrollTranscriptToPage(pageIndex);
             isMobileSidePanelOpen.value = false;
@@ -294,7 +310,11 @@ export default {
             if (!props.file || downloading.value) return;
             downloading.value = true;
             try {
-                await downloadFile(props.file.id);
+                if (fileCategory.value === 'pdf' && props.file.isPdfMarked) {
+                    await downloadPdfMarkPdf(props.file.id);
+                } else {
+                    await downloadFile(props.file.id);
+                }
             } catch (e) {
                 showToast(`Failed to download: ${getErrorMessage(e)}`);
             } finally {
@@ -393,11 +413,17 @@ export default {
                     previewUrl.value = signedUrl;
                     transcriptPages.value = transcriptData.pages;
                 } else if (category === 'pdf') {
-                    const signedUrl = await fetchDownloadUrl(props.file.id);
+                    const signedUrl = props.file.isPdfMarked
+                        ? await fetchPdfMarkPdfUrl(props.file.id)
+                        : await fetchDownloadUrl(props.file.id);
                     if (seq !== activeLoadSeq) return;
-                    previewUrl.value = signedUrl.includes('?')
+                    const inlineUrl = signedUrl.includes('?')
                         ? `${signedUrl}&inline=1`
                         : `${signedUrl}?inline=1`;
+                    previewUrl.value =
+                        typeof props.initialPage === 'number' && props.initialPage >= 0
+                            ? `${inlineUrl}#page=${props.initialPage + 1}`
+                            : inlineUrl;
                 } else if (category === 'text') {
                     const fileSize = Number(props.file.size || 0);
                     if (fileSize > MAX_TEXT_PREVIEW_BYTES) {
@@ -426,7 +452,10 @@ export default {
                     }
                 }
 
-                if (category === 'note') {
+                if (
+                    category === 'note' ||
+                    (category === 'pdf' && Boolean(props.file.isPdfMarked))
+                ) {
                     const applied = await fetchAndApplyNoteInsights(props.file.id, seq);
                     if (!applied) return;
                     if (
@@ -452,8 +481,9 @@ export default {
                 if (seq !== activeLoadSeq) return;
                 console.error('Failed to load file content:', e);
                 error.value =
-                    category === 'note'
-                        ? 'Failed to render notebook pages.'
+                    category === 'note' ||
+                    (category === 'pdf' && Boolean(props.file.isPdfMarked))
+                        ? 'Failed to load document preview or insights.'
                         : `Failed to load file preview: ${getErrorMessage(e)}`;
             } finally {
                 if (seq === activeLoadSeq) {
@@ -496,7 +526,10 @@ export default {
                 }
                 return;
             }
-            if (fileCategory.value !== 'note') {
+            if (
+                fileCategory.value !== 'note' &&
+                !(fileCategory.value === 'pdf' && props.file?.isPdfMarked)
+            ) {
                 transcriptPages.value = [];
                 titleTranscripts.value = {};
                 realSummaries.value = [];
@@ -528,6 +561,8 @@ export default {
                     (item) =>
                         String(item.id) === String(props.file.id) ||
                         String(item.newId) === String(props.file.id) ||
+                        String(item.id) === String(props.file.pdfMarkFileId) ||
+                        String(item.newId) === String(props.file.pdfMarkFileId) ||
                         item.messageType === 'STARTSYNC',
                 );
                 if (matchesFile) {
@@ -593,6 +628,7 @@ export default {
             fileExt,
             fileCategory,
             showSidePanel,
+            canNavigatePages,
             zoomPercent,
             canvasMaxWidthPx,
             zoomOut,
@@ -761,7 +797,7 @@ export default {
                 :is-open-mobile="isMobileSidePanelOpen"
                 :active-tab="activeRightTab"
                 :active-page-index="activePageIndex"
-                :has-canvas-pages="pages.length > 0"
+                :can-navigate-pages="canNavigatePages"
                 :is-loading-transcript="isLoadingTranscript"
                 :transcript-pages="transcriptPages"
                 :display-transcript-pages="displayTranscriptPages"

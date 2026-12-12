@@ -168,7 +168,7 @@ class SummaryModule(ProcessorModule):
                     select(UserFileDO.file_name).where(UserFileDO.id == file_id)
                 )
             ).scalar_one_or_none()
-            if not file_name or not file_name.lower().endswith(".note"):
+            if not file_name or not file_name.lower().endswith((".note", ".pdf")):
                 return False
 
             pages = (

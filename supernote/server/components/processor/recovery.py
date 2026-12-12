@@ -16,6 +16,7 @@ import time
 from collections.abc import Sequence
 
 from sqlalchemy import and_, or_, select
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql import ColumnElement
 
 from supernote.models.base import ProcessingStatus, TaskEntityType
@@ -49,8 +50,22 @@ _IMAGE_NAME_SUFFIX_PATTERNS: tuple[str, ...] = (
 
 
 def processable_name_filter(enable_image_processing: bool) -> ColumnElement[bool]:
-    """Return a SQLAlchemy predicate matching `.note` and (when enabled) standalone image filenames."""
+    """Match notes, paired PDFs, and (when enabled) standalone image filenames."""
+    mark_file = aliased(UserFileDO)
+    paired_mark_exists = select(mark_file.id).where(
+        mark_file.user_id == UserFileDO.user_id,
+        mark_file.directory_id == UserFileDO.directory_id,
+        mark_file.file_name == UserFileDO.file_name + ".mark",
+        mark_file.is_active == "Y",
+        mark_file.is_folder == "N",
+    )
     filters: list[ColumnElement[bool]] = [UserFileDO.file_name.ilike("%.note")]
+    filters.append(
+        and_(
+            UserFileDO.file_name.ilike("%.pdf"),
+            paired_mark_exists.correlate(UserFileDO).exists(),
+        )
+    )
     if enable_image_processing:
         filters.extend(
             UserFileDO.file_name.ilike(pattern)
@@ -66,8 +81,8 @@ def should_process_file_path(
     image_include_patterns: Sequence[str] = (),
     image_exclude_patterns: Sequence[str] = DEFAULT_IMAGE_EXCLUDE_PATTERNS,
 ) -> bool:
-    """Return True when `file_path` is a `.note` file or an allowed standalone image."""
-    if file_path.lower().endswith(".note"):
+    """Return True for notes, paired PDFs, and allowed standalone images."""
+    if file_path.lower().endswith((".note", ".pdf")):
         return True
     return is_indexable_image_path(
         file_path,
@@ -172,7 +187,7 @@ def _build_missing_file_conditions(
             ).exists()
             if not module.supports_standalone_images:
                 missing_cond = and_(
-                    UserFileDO.file_name.ilike("%.note"),
+                    processable_name_filter(False),
                     missing_cond,
                 )
             conditions.append(missing_cond)
@@ -200,7 +215,7 @@ def _build_missing_file_conditions(
             )
             if not module.supports_standalone_images:
                 page_missing_exists = and_(
-                    UserFileDO.file_name.ilike("%.note"),
+                    processable_name_filter(False),
                     page_missing_exists,
                 )
             conditions.append(page_missing_exists)
