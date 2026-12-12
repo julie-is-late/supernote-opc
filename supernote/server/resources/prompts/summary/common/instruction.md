@@ -13,6 +13,7 @@ Return a list of `SummarySegment` objects covering logical units of time or topi
 Write **3–6 tight Markdown bullets** per segment (do NOT write dense paragraphs or repeat `###` subheadings for every day):
 - **Synthesize and group**: Combine related updates under bold topic labels (e.g., `- **Kitchen remodel**: ...`, `- **Training**: ...`, `- **Decisions**: ...`).
 - **Keep high-signal facts**: Preserve key outcomes, decisions, people, concrete numbers/prices/metrics, dates/deadlines, and meaningful open or migrated (`>` / `<` / `•`) commitments. Distinguish completed milestones (`X`) from open items cleanly.
+- **Honor handwritten emphasis**: In the transcript, `**text**` marks writing emphasized with a grey highlighter, noticeably thicker pen, or underline. Treat those marked words and phrases as intentional signals of importance: prioritize their associated decisions, outcomes, warnings, and commitments, and do not discard them as routine noise. Combine their meaning with the surrounding context rather than treating the Markdown markers as literal content.
 - **Skip ephemeral noise**: Omit routine errands, grocery lists, laundry, weather remarks, and trivial chores unless tied to a larger milestone or decision.
 - **Reflections**: If the transcript includes a review or reflection, distill the main takeaway into one concise bullet.
 

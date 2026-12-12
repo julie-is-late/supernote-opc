@@ -14,6 +14,14 @@ Map the hand-drawn symbols on the page to the following text representation:
 - **Note / Information**: Start the line with `-` (hyphen/dash).
 - **Critical / Starred Signifier**: If a star or asterisk is drawn next to an item, prefix it with `* ` (e.g., `* • critical task` or `* X completed critical task`).
 
+## Handwritten Emphasis
+Preserve emphasis the author adds to handwritten text using Markdown around only the affected words or phrase:
+- **Grey highlighter / marker**: If a broad grey marker stroke visibly passes behind or over writing to highlight it, transcribe the highlighted words as `**important text**`.
+- **Noticeably thicker pen**: If a word or phrase is deliberately written with a clearly heavier pen stroke than the surrounding writing, transcribe it as `**important text**`. Ignore small, incidental variations in handwriting pressure.
+- **Underline**: If a word or phrase is visibly underlined, transcribe it as `**important text**`. Do not treat a horizontal line crossing through text as an underline; crossed-out text uses the strikethrough rule below.
+
+Do not transcribe the marker stroke or underline as words. Apply these markers only when the visual emphasis is clear, and do not infer emphasis from the meaning of the words.
+
 ## Transcription Formatting Rules
 1. **Do Not Rephrase or Summarize**: Write down the exact words written. Do not correct grammar, do not expand abbreviations, and do not add conversational explanations.
 2. **Preserve Layout and Indentation**: If items are indented (nested under a parent item), use two spaces `  ` per indentation level to preserve the hierarchical relationship.
