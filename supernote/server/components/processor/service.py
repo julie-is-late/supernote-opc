@@ -35,6 +35,7 @@ from supernote.server.constants import (
     DEFAULT_PAGE_CONCURRENCY,
 )
 from supernote.server.db.models.note_processing import (
+    NoteMetadataDO,
     NotePageContentDO,
     SystemTaskDO,
 )
@@ -63,6 +64,10 @@ from supernote.server.services.file import FileService
 from supernote.server.utils.image import (
     DEFAULT_IMAGE_EXCLUDE_PATTERNS,
     is_processable_filename,
+)
+from supernote.server.utils.pdf_mark import (
+    get_paired_pdf_id_for_mark,
+    get_pdf_mark_files,
 )
 
 from . import queries, runner
@@ -126,6 +131,8 @@ class ProcessorService:
             asyncio.Queue()
         )  # Queue of (entity_type, user_id, entity_id)
         self.processing_entities: set[ProcessorWorkItem] = set()
+        self._active_entities: set[ProcessorWorkItem] = set()
+        self._rerun_entities: set[ProcessorWorkItem] = set()
         self._entity_locks: dict[ProcessorWorkItem, asyncio.Lock] = {}
         self._entity_lock_refcounts: dict[ProcessorWorkItem, int] = {}
         self.workers: list[asyncio.Task] = []
@@ -185,10 +192,13 @@ class ProcessorService:
         item = ProcessorWorkItem(
             entity_type=entity_type, user_id=user_id, entity_id=entity_id
         )
-        if item not in self.processing_entities:
-            self.processing_entities.add(item)
-            await self.queue.put(item)
-            self._update_queue_metrics()
+        if item in self.processing_entities:
+            if item in self._active_entities:
+                self._rerun_entities.add(item)
+            return
+        self.processing_entities.add(item)
+        await self.queue.put(item)
+        self._update_queue_metrics()
 
     @asynccontextmanager
     async def _entity_lock(
@@ -325,14 +335,43 @@ class ProcessorService:
         """Enqueue file for processing."""
         if not isinstance(event, NoteUpdatedEvent):
             return
+        file_id = event.file_id
         file_path = event.file_path
+        lowered_path = file_path.lower()
+        if lowered_path.endswith(".pdf.mark"):
+            paired_pdf_id = await get_paired_pdf_id_for_mark(
+                self.session_manager,
+                mark_file_id=event.file_id,
+                user_id=event.user_id,
+            )
+            if paired_pdf_id is None:
+                logger.debug(
+                    f"Skipping unpaired PDF mark file {event.file_id} ({file_path})"
+                )
+                return
+            file_id = paired_pdf_id
+            file_path = await self.file_service.get_full_path_by_node(
+                event.user_id, file_id
+            )
+        elif lowered_path.endswith(".pdf"):
+            pair = await get_pdf_mark_files(
+                self.session_manager,
+                self.file_service.blob_storage,
+                file_id=event.file_id,
+                user_id=event.user_id,
+            )
+            if pair is None:
+                logger.debug(
+                    f"Skipping unpaired PDF file {event.file_id} ({file_path})"
+                )
+                return
         if not file_path:
             file_path = await self.file_service.get_full_path_by_node(
-                event.user_id, event.file_id
+                event.user_id, file_id
             )
         if not file_path or not self._should_process_file_path(file_path):
             logger.debug(
-                f"Skipping missing, excluded, or disabled file {event.file_id} ({file_path})"
+                f"Skipping missing, excluded, or disabled file {file_id} ({file_path})"
             )
             return
         if event.defer_processing:
@@ -344,14 +383,14 @@ class ProcessorService:
                     delete(SystemTaskDO).where(
                         SystemTaskDO.user_id == event.user_id,
                         SystemTaskDO.entity_type == TaskEntityType.FILE.value,
-                        SystemTaskDO.entity_id == event.file_id,
+                        SystemTaskDO.entity_id == file_id,
                         SystemTaskDO.task_type == TaskType.PAGE_HASHING,
                     )
                 )
                 await session.commit()
             return
-        logger.info(f"Received update for file: {event.file_id} ({file_path})")
-        await self.enqueue_entity(TaskEntityType.FILE, event.user_id, event.file_id)
+        logger.info(f"Received update for file: {file_id} ({file_path})")
+        await self.enqueue_entity(TaskEntityType.FILE, event.user_id, file_id)
 
     async def handle_sync_completed(self, event: Event) -> None:
         """Discover and enqueue unprocessed or updated .note files after sync completes."""
@@ -363,6 +402,15 @@ class ProcessorService:
         """Clean up artifacts when a processed file is permanently purged."""
         if not isinstance(event, VfsItemPurgedEvent):
             return
+        if event.name.lower().endswith(".pdf.mark"):
+            return
+        if event.name.lower().endswith(".pdf"):
+            async with self.session_manager.session() as session:
+                metadata = await session.get(
+                    NoteMetadataDO, (event.user_id, event.item_id)
+                )
+            if metadata is None or metadata.file_type != "pdf":
+                return
         if event.is_folder or not is_processable_filename(event.name):
             return
         file_id = event.item_id
@@ -538,6 +586,7 @@ class ProcessorService:
                     self._update_queue_metrics()
                     await asyncio.sleep(0.5)
                     continue
+                self._active_entities.add(item)
                 try:
                     await self.process_entity(
                         item.entity_type, item.entity_id, user_id=item.user_id
@@ -548,7 +597,12 @@ class ProcessorService:
                         exc_info=True,
                     )
                 finally:
-                    self.processing_entities.discard(item)
+                    self._active_entities.discard(item)
+                    if item in self._rerun_entities:
+                        self._rerun_entities.discard(item)
+                        self.queue.put_nowait(item)
+                    else:
+                        self.processing_entities.discard(item)
                     self.queue.task_done()
                     self._update_queue_metrics()
             except asyncio.CancelledError:

@@ -43,6 +43,10 @@ import WikiPageReader, {
 } from '../../supernote/server/static/js/components/wiki/WikiPageReader.js';
 import WikiSidebar from '../../supernote/server/static/js/components/wiki/WikiSidebar.js';
 import {
+    expandPdfMarkSourceIds,
+    groupPdfMarkFiles,
+} from '../../supernote/server/static/js/utils/pdfMark.js';
+import {
     loadServerFeatures,
     resetServerFeatures,
 } from '../../supernote/server/static/js/composables/useServerFeatures.js';
@@ -189,6 +193,72 @@ test('FileBrowserPanel.js: compareItems groups folders first across name, size, 
     );
 });
 
+test('pdfMark.js: pairs only exact PDF sidecars and expands logical selections', () => {
+    const files = [
+        { id: '1', name: 'Paper.pdf', isDirectory: false },
+        { id: '2', name: 'Paper.pdf.mark', isDirectory: false },
+        { id: '3', name: 'Loose.pdf.mark', isDirectory: false },
+        { id: '4', name: 'Folder', isDirectory: true },
+        { id: '5', name: 'Case.PDF', isDirectory: false },
+        { id: '6', name: 'Case.PDF.mark', isDirectory: false },
+    ];
+
+    const grouped = groupPdfMarkFiles(files);
+    assert.deepEqual(grouped.map((file) => file.name), [
+        'Paper.pdf',
+        'Loose.pdf.mark',
+        'Folder',
+        'Case.PDF',
+    ]);
+    assert.equal(grouped[0].isPdfMarked, true);
+    assert.equal(grouped[0].pdfMarkFileId, '2');
+    assert.deepEqual(
+        expandPdfMarkSourceIds(grouped, ['1', '3', '4']),
+        ['1', '2', '3', '4'],
+    );
+});
+
+test('FileBrowserPanel.js: move and delete paired PDFs as a unit', async () => {
+    const calls = [];
+    const noop = async () => {};
+    const panel = await mountComposable(() =>
+        FileBrowserPanel.setup(
+            {
+                files: [
+                    { id: 'pdf-1', name: 'Paper.pdf', isDirectory: false },
+                    { id: 'mark-1', name: 'Paper.pdf.mark', isDirectory: false },
+                ],
+                currentDirectoryId: '0',
+                breadcrumbs: [{ id: '0', name: 'Cloud' }],
+                isLoading: false,
+                error: null,
+                processingStatuses: {},
+                selectedIds: ['pdf-1'],
+                createFolder: noop,
+                uploadFiles: noop,
+                publishDocument: noop,
+                deleteItems: async (ids) => calls.push(['delete', ids]),
+                deletePdfMarkPair: async (...ids) => calls.push(['delete-pair', ...ids]),
+                moveItems: async (ids, target) => calls.push(['move', ids, target]),
+                movePdfMarkPair: async (...args) => calls.push(['move-pair', ...args]),
+                renameItem: async () => {},
+            },
+            { emit() {} },
+        ),
+    );
+
+    try {
+        await panel.result.onConfirmMove('destination');
+        await panel.result.confirmDeleteSelected();
+        assert.deepEqual(calls, [
+            ['move-pair', 'pdf-1', 'mark-1', 'destination'],
+            ['delete-pair', 'pdf-1', 'mark-1'],
+        ]);
+    } finally {
+        panel.unmount();
+    }
+});
+
 test('FileBrowserPanel.js: + New menu actions close the menu and open target modals', async () => {
     const noop = async () => {};
     const panel = await mountComposable(() =>
@@ -205,7 +275,9 @@ test('FileBrowserPanel.js: + New menu actions close the menu and open target mod
                 uploadFiles: noop,
                 publishDocument: noop,
                 deleteItems: noop,
+                deletePdfMarkPair: noop,
                 moveItems: noop,
+                movePdfMarkPair: noop,
                 renameItem: noop,
             },
             { emit() {} },
@@ -240,7 +312,7 @@ test('ViewerSidePanel.js: renders standalone image OCR & scene description as sa
                 isOpenMobile: false,
                 activeTab: 'transcription',
                 activePageIndex: 0,
-                hasCanvasPages: false,
+                canNavigatePages: false,
                 isLoadingTranscript: false,
                 transcriptPages: [
                     {
@@ -281,7 +353,7 @@ test('ViewerSidePanel.js: hides image HTML on whitespace-only text and keeps not
                 isOpenMobile: false,
                 activeTab: 'transcription',
                 activePageIndex: 0,
-                hasCanvasPages: false,
+                canNavigatePages: false,
                 isLoadingTranscript: false,
                 transcriptPages: [{ pageIndex: 0, pageId: 'img', text: '   \n  ' }],
                 displayTranscriptPages: [],
@@ -309,7 +381,7 @@ test('ViewerSidePanel.js: hides image HTML on whitespace-only text and keeps not
                 isOpenMobile: false,
                 activeTab: 'transcription',
                 activePageIndex: 0,
-                hasCanvasPages: true,
+                canNavigatePages: true,
                 isLoadingTranscript: false,
                 transcriptPages: [{ pageIndex: 0, pageId: 'p1', text: 'Hello' }],
                 displayTranscriptPages: [],
@@ -338,7 +410,7 @@ test('ViewerSidePanel.js: hides image HTML on whitespace-only text and keeps not
                 isOpenMobile: false,
                 activeTab: 'outline',
                 activePageIndex: 1,
-                hasCanvasPages: true,
+                canNavigatePages: true,
                 isLoadingTranscript: false,
                 transcriptPages: [],
                 displayTranscriptPages: [],
@@ -383,7 +455,7 @@ test('ViewerSidePanel.js: explains transcript gaps by disabled component, OCR se
                     isOpenMobile: false,
                     activeTab: 'transcription',
                     activePageIndex: 0,
-                    hasCanvasPages: true,
+                    canNavigatePages: true,
                     isLoadingTranscript: false,
                     transcriptPages: [],
                     displayTranscriptPages: [],

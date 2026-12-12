@@ -211,6 +211,47 @@ async def test_processor_deduplication(processor_service: ProcessorService) -> N
     )
 
 
+async def test_processor_requeues_update_received_during_processing(
+    processor_service: ProcessorService,
+) -> None:
+    started = asyncio.Event()
+    release_first_run = asyncio.Event()
+    second_run_started = asyncio.Event()
+
+    class GatedModule(SlowModule):
+        async def process(
+            self,
+            file_id: int,
+            session_manager: DatabaseSessionManager,
+            page_index: int | None = None,
+            page_id: str | None = None,
+            **kwargs: object,
+        ) -> None:
+            self.calls.append((file_id, page_index, page_id))
+            if len(self.calls) == 1:
+                started.set()
+                await release_first_run.wait()
+            else:
+                second_run_started.set()
+
+    module = GatedModule("Hashing", 0.0)
+    processor_service.set_modules([module])
+    await processor_service.start()
+    event = NoteUpdatedEvent(file_id=123, user_id=1, file_path="test.note")
+
+    try:
+        await processor_service.handle_note_updated(event)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        await processor_service.handle_note_updated(event)
+        release_first_run.set()
+        await asyncio.wait_for(second_run_started.wait(), timeout=1)
+        await asyncio.wait_for(processor_service.queue.join(), timeout=1)
+
+        assert module.calls == [(123, None, None), (123, None, None)]
+    finally:
+        await processor_service.stop()
+
+
 async def test_handle_note_deleted_cleanup(
     component_core: ServerCore,
     load_components: LoadComponents,

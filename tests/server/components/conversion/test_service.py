@@ -2,11 +2,14 @@
 
 import base64
 import hashlib
+import io
 import re
 import zlib
 from pathlib import Path
 
 import pytest
+from pypdf import PdfReader
+from reportlab.pdfgen.canvas import Canvas
 from sqlalchemy import text
 
 from supernote.models.summary import (
@@ -43,6 +46,56 @@ from tests.server.components.conftest import LoadComponents
 
 async def _read(blob_storage: BlobStorage, key: str) -> bytes:
     return b"".join([chunk async for chunk in blob_storage.get(CACHE_BUCKET, key)])
+
+
+async def test_convert_pdf_mark_to_pdf_preserves_original_text(
+    conversion_service: ConversionService,
+    session_manager: DatabaseSessionManager,
+    blob_storage: BlobStorage,
+    test_user_id: int,
+) -> None:
+    pdf_id = 5011
+    pdf_key = "pdf_mark_5011.pdf"
+    mark_key = "pdf_mark_5011.pdf.mark"
+    pdf_buffer = io.BytesIO()
+    canvas = Canvas(pdf_buffer, pagesize=(612, 792))
+    canvas.drawString(72, 720, "Selectable original PDF text")
+    canvas.save()
+    await blob_storage.put(USER_DATA_BUCKET, pdf_key, pdf_buffer.getvalue())
+    mark_path = Path("tests/testdata/nelinory/A5X_TestNote.pdf.mark")
+    await blob_storage.put(USER_DATA_BUCKET, mark_key, mark_path.read_bytes())
+    async with session_manager.session() as session:
+        session.add_all(
+            [
+                UserFileDO(
+                    id=pdf_id,
+                    user_id=test_user_id,
+                    directory_id=0,
+                    file_name="Reading.pdf",
+                    is_folder="N",
+                    storage_key=pdf_key,
+                    md5="pdf-md5",
+                ),
+                UserFileDO(
+                    id=pdf_id + 1,
+                    user_id=test_user_id,
+                    directory_id=0,
+                    file_name="Reading.pdf.mark",
+                    is_folder="N",
+                    storage_key=mark_key,
+                    md5="mark-md5",
+                ),
+            ]
+        )
+        await session.commit()
+
+    await conversion_service.convert_pdf_mark_to_pdf("test@example.com", pdf_id)
+    blob = await conversion_service.get_pdf_marked_pdf("test@example.com", pdf_id)
+
+    assert blob is not None
+    assert blob.file_name == "Reading-annotated.pdf"
+    merged = PdfReader(io.BytesIO(await _read(blob_storage, blob.storage_key)))
+    assert "Selectable original PDF text" in merged.pages[0].extract_text()
 
 
 @pytest.fixture

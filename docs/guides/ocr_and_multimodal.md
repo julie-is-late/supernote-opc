@@ -1,8 +1,14 @@
 # Handwriting OCR & Multimodal Workflows
 
-On-device handwriting recognition drains battery and often misses dense cursive, Bullet Journal symbols, tables, and hand-drawn diagrams. If you configure an optional Vision AI provider, Open Private Cloud runs a background pipeline that turns your synced `.note` notebooks and standalone images into searchable Markdown, rendered diagrams, summaries, and visual context for AI assistants.
+On-device handwriting recognition drains battery and often misses dense cursive, Bullet Journal symbols, tables, and hand-drawn diagrams. If you configure an optional Vision AI provider, Open Private Cloud runs a background pipeline that turns your synced `.note` notebooks, PDFs with Supernote annotation sidecars, and standalone images into searchable Markdown, rendered diagrams, summaries, and visual context for AI assistants.
 
 Nothing in this pipeline is required. Unchanged and blank pages are skipped automatically, and if you leave AI unconfigured, your server still syncs files and renders notebook pages with no AI overhead.
+
+## PDFs with Supernote annotations
+
+When a PDF and its same-folder `document.pdf.mark` sidecar are synced, the server composes each PDF page with its Supernote ink and highlight/underline annotations for the normal OCR, transcript, summary, embedding, and search pipeline. A changed PDF or mark sidecar refreshes the paired pages. OCR requires a configured vision model.
+
+To download a merged copy, call `POST /api/file/pdf/mark/to/pdf` with `{"id": <file_id>}`. The response contains a signed URL at `/api/oss/pdf-mark/{file_id}`. The original PDF remains the bottom layer in the export, preserving its selectable embedded text; Supernote annotations are rasterized above it. This export requires the matching `.pdf.mark` sidecar.
 
 <p align="center">
   <img src="../static-assets/web-notebook-viewer.png" alt="Handwritten Notebook Viewer side-by-side with AI Markdown OCR Transcript" width="840">

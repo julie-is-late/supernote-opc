@@ -34,6 +34,11 @@ from supernote.server.services.file import FileService
 from supernote.server.utils.hashing import get_md5_hash
 from supernote.server.utils.image import STANDALONE_IMAGE_PAGE_ID, is_image_filename
 from supernote.server.utils.paths import get_page_png_path, is_valid_page_id
+from supernote.server.utils.pdf_mark import (
+    get_pdf_mark_files,
+    is_pdf_filename,
+    pdf_mark_page_identities,
+)
 
 from .base import ProcessorModule, TaskScope
 
@@ -197,10 +202,30 @@ class PageHashingModule(ProcessorModule):
             raise FileNotFoundError(f"File {abs_path} does not exist on disk")
 
         loop = asyncio.get_running_loop()
-        page_identities = await loop.run_in_executor(
-            None,
-            partial(_extract_page_identities, str(abs_path)),
-        )
+        if is_pdf_filename(file_name):
+            pair = await get_pdf_mark_files(
+                session_manager,
+                self.file_service.blob_storage,
+                file_id=file_id,
+                user_id=user_id,
+            )
+            if pair is None:
+                logger.info(f"Skipping unpaired PDF file_id={file_id}")
+                return
+            page_identities = await loop.run_in_executor(
+                None,
+                partial(
+                    pdf_mark_page_identities,
+                    pair.pdf_path,
+                    pdf_md5=pair.pdf_md5,
+                    mark_md5=pair.mark_md5,
+                ),
+            )
+        else:
+            page_identities = await loop.run_in_executor(
+                None,
+                partial(_extract_page_identities, str(abs_path)),
+            )
 
         async with session_manager.session() as session:
             content_diff = await self._sync_page_content_hashes(

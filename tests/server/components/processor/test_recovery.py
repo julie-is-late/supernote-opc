@@ -4,6 +4,7 @@ import logging
 import time
 
 import pytest
+from sqlalchemy import select
 
 from supernote.models.base import ProcessingStatus, TaskEntityType, TaskType
 from supernote.server.components.processor.base import (
@@ -16,12 +17,61 @@ from supernote.server.components.processor.recovery import (
     find_missing_file_work_items,
     find_missing_summary_work_items,
     find_stalled_work_items,
+    processable_name_filter,
 )
 from supernote.server.db.models.file import UserFileDO
 from supernote.server.db.models.note_processing import NotePageContentDO, SystemTaskDO
 from supernote.server.db.session import DatabaseSessionManager
 from supernote.server.services.file import FileService
 from tests.fixtures.processor import StubProcessorModule
+
+
+async def test_processable_name_filter_includes_only_paired_pdfs(
+    session_manager: DatabaseSessionManager,
+) -> None:
+    async with session_manager.session() as session:
+        session.add_all(
+            [
+                UserFileDO(
+                    id=290,
+                    user_id=1,
+                    directory_id=10,
+                    file_name="paired.pdf",
+                    is_active="Y",
+                    is_folder="N",
+                ),
+                UserFileDO(
+                    id=291,
+                    user_id=1,
+                    directory_id=10,
+                    file_name="paired.pdf.mark",
+                    is_active="Y",
+                    is_folder="N",
+                ),
+                UserFileDO(
+                    id=292,
+                    user_id=1,
+                    directory_id=11,
+                    file_name="unpaired.pdf",
+                    is_active="Y",
+                    is_folder="N",
+                ),
+            ]
+        )
+        await session.commit()
+
+        rows = (
+            (
+                await session.execute(
+                    select(UserFileDO.id).where(processable_name_filter(False))
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    assert 290 in rows
+    assert 292 not in rows
 
 
 async def test_find_incomplete_work_items_skips_completed_and_unknown_entity_types(

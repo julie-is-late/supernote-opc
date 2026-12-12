@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from aiohttp.test_utils import TestClient
+from reportlab.pdfgen.canvas import Canvas
 
 from supernote.client.device import DeviceClient
 from supernote.client.extended import ExtendedClient
@@ -125,6 +128,65 @@ async def test_note_to_pdf_and_oss_pdf_download(
     assert pdf_bytes.startswith(b"%PDF")
 
 
+async def test_pdf_mark_to_pdf_and_oss_download(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    session_manager: DatabaseSessionManager,
+    test_user_id: int,
+) -> None:
+    assert client.app is not None
+    file_id = 9208
+    pdf_key = f"conversion_http_{file_id}.pdf"
+    mark_key = f"conversion_http_{file_id}.pdf.mark"
+    output = io.BytesIO()
+    canvas = Canvas(output, pagesize=(612, 792))
+    canvas.drawString(72, 720, "Selectable PDF text")
+    canvas.save()
+    await client.app[BLOB_STORAGE_KEY].put(USER_DATA_BUCKET, pdf_key, output.getvalue())
+    mark_path = Path("tests/testdata/nelinory/A5X_TestNote.pdf.mark")
+    await client.app[BLOB_STORAGE_KEY].put(
+        USER_DATA_BUCKET, mark_key, mark_path.read_bytes()
+    )
+    async with session_manager.session() as session:
+        session.add_all(
+            [
+                UserFileDO(
+                    id=file_id,
+                    user_id=test_user_id,
+                    directory_id=0,
+                    file_name="HttpReading.pdf",
+                    is_folder="N",
+                    storage_key=pdf_key,
+                    md5=f"pdf_{file_id}",
+                ),
+                UserFileDO(
+                    id=file_id + 1,
+                    user_id=test_user_id,
+                    directory_id=0,
+                    file_name="HttpReading.pdf.mark",
+                    is_folder="N",
+                    storage_key=mark_key,
+                    md5=f"mark_{file_id}",
+                ),
+            ]
+        )
+        await session.commit()
+
+    response = await client.post(
+        "/api/file/pdf/mark/to/pdf",
+        json={"id": file_id},
+        headers=auth_headers,
+    )
+    assert response.status == 200
+    download_url = (await response.json())["url"]
+    assert f"/api/oss/pdf-mark/{file_id}?" in download_url
+
+    parsed_url = urlsplit(download_url)
+    download = await client.get(f"{parsed_url.path}?{parsed_url.query}")
+    assert download.status == 200
+    assert (await download.read()).startswith(b"%PDF")
+
+
 async def test_extended_note_cover_converts_only_first_page(
     client: TestClient,
     auth_headers: dict[str, str],
@@ -190,6 +252,7 @@ async def test_extended_note_cover_returns_none_when_preview_disabled(
         "/api/extended/file/note/cover",
         "/api/file/note/to/png",
         "/api/file/note/to/pdf",
+        "/api/file/pdf/mark/to/pdf",
     ],
 )
 async def test_conversion_endpoints_reject_malformed_payload(
@@ -208,6 +271,7 @@ async def test_conversion_endpoints_reject_malformed_payload(
         "/api/oss/png/notanint/0",
         "/api/oss/png/9201/notanint",
         "/api/oss/pdf/notanint",
+        "/api/oss/pdf-mark/notanint",
         "/api/oss/pdf/9202?pages=bad",
     ],
 )
@@ -230,6 +294,7 @@ async def test_oss_render_downloads_reject_invalid_path_or_query_params(
         "/api/oss/png/9201/0",
         "/api/oss/png/notanint/0",
         "/api/oss/pdf/9202",
+        "/api/oss/pdf-mark/9202",
         "/api/oss/pdf/notanint",
     ],
 )
