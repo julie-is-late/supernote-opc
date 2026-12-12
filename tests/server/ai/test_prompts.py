@@ -130,6 +130,34 @@ def test_builtin_summary_prompt_uses_full_path_to_resolve_vague_subjects() -> No
     assert "do not present path contents as notes" in prompt
 
 
+def test_builtin_ocr_prompt_marks_visual_emphasis() -> None:
+    page_metadata = PageMetadata(
+        file_name="Journal.note",
+        page_index=0,
+        page_id="P1",
+        notebook_create_time=None,
+    )
+
+    prompt = format_ocr_prompt(page_metadata)
+
+    assert "grey marker" in prompt
+    assert "noticeably thicker pen" in prompt.casefold()
+    assert "transcribe it as `**important text**`" in prompt
+    assert (
+        "If a word or phrase is visibly underlined, transcribe it as "
+        "`**important text**`"
+    ) in prompt
+    assert "crossed-out text uses the strikethrough rule" in prompt
+
+
+def test_builtin_summary_prompt_prioritizes_ocr_emphasis() -> None:
+    prompt = format_summary_prompt("**important decision** and **deadline**")
+
+    assert "`**text**` marks writing emphasized with a grey highlighter" in prompt
+    assert "or underline" in prompt
+    assert "do not discard them as routine noise" in prompt
+
+
 def test_format_ocr_prompt_routes_by_page_style_when_filename_has_no_custom_prompt(
     tmp_path: Path,
 ) -> None:
