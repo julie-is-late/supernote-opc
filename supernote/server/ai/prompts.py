@@ -110,14 +110,19 @@ def format_ocr_prompt(
     *,
     custom_type: str | None = None,
     vocabulary: Sequence[str] = (),
+    force_type: str | None = None,
     prompt_loader: PromptLoader = PROMPT_LOADER,
 ) -> str:
     """Format the full OCR prompt including page metadata header and template.
 
-    `vocabulary` lists spellings the writer uses, nearest scope first.
+    `vocabulary` lists spellings the writer uses, nearest scope first. `force_type`
+    overrides filename/page-style routing and always selects the given prompt
+    category directory (falling back to `common` + `default` when absent).
     """
-    if custom_type is not None:
-        resolved_custom_type: str | None = custom_type
+    if force_type is not None:
+        resolved_custom_type: str | None = force_type
+    elif custom_type is not None:
+        resolved_custom_type = custom_type
     elif prompt_loader.has_custom_prompt(
         PromptId.OCR_TRANSCRIPTION, page_metadata.file_name_basis
     ):

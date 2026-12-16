@@ -66,6 +66,7 @@ from supernote.server.utils.image import (
     is_processable_filename,
 )
 from supernote.server.utils.pdf_mark import (
+    find_paired_pdf_id_by_name,
     get_paired_pdf_id_for_mark,
     get_pdf_mark_files,
 )
@@ -402,18 +403,27 @@ class ProcessorService:
         """Clean up artifacts when a processed file is permanently purged."""
         if not isinstance(event, VfsItemPurgedEvent):
             return
+        file_id = event.item_id
         if event.name.lower().endswith(".pdf.mark"):
-            return
+            # The sidecar row is already gone; redirect cleanup to the paired PDF,
+            # since all derived processing artifacts are keyed by the PDF's id.
+            paired_pdf_id = await find_paired_pdf_id_by_name(
+                self.session_manager,
+                user_id=event.user_id,
+                mark_name=event.name,
+            )
+            if paired_pdf_id is None:
+                return
+            file_id = paired_pdf_id
         if event.name.lower().endswith(".pdf"):
             async with self.session_manager.session() as session:
                 metadata = await session.get(
-                    NoteMetadataDO, (event.user_id, event.item_id)
+                    NoteMetadataDO, (event.user_id, file_id)
                 )
             if metadata is None or metadata.file_type != "pdf":
                 return
         if event.is_folder or not is_processable_filename(event.name):
             return
-        file_id = event.item_id
         logger.info(f"Received delete for note: {file_id}")
 
         async with self._entity_lock(TaskEntityType.FILE, event.user_id, file_id):

@@ -396,7 +396,11 @@ class ConversionService:
         await self.blob_storage.put(CACHE_BUCKET, pdf_storage_key, pdf_bytes)
 
     async def convert_pdf_mark_to_pdf(self, user: str, file_id: int) -> None:
-        """Merge a PDF with its `.pdf.mark` sidecar and cache the searchable export."""
+        """Merge a PDF with its `.pdf.mark` sidecar and cache the searchable export.
+
+        Re-renders only when the current (pdf_md5, mark_md5) revision is not
+        already cached, so repeat views of unchanged files skip the merge.
+        """
         user_id = await self.user_service.get_user_id(user)
         pair = await get_pdf_mark_files(
             self.session_manager,
@@ -406,16 +410,18 @@ class ConversionService:
         )
         if pair is None:
             raise FileNotFound(f"Paired PDF and mark file {file_id} not found")
-        pdf_bytes = await asyncio.to_thread(
-            merge_pdf_marked_document,
-            pair.pdf_path,
-            pair.mark_path,
-        )
         storage_key = get_pdf_mark_conversion_path(
             user_id,
             file_id,
             pair.pdf_md5,
             pair.mark_md5,
+        )
+        if await self.blob_storage.exists(CACHE_BUCKET, storage_key):
+            return
+        pdf_bytes = await asyncio.to_thread(
+            merge_pdf_marked_document,
+            pair.pdf_path,
+            pair.mark_path,
         )
         await self.blob_storage.put(CACHE_BUCKET, storage_key, pdf_bytes)
 

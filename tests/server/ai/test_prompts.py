@@ -158,6 +158,44 @@ def test_builtin_summary_prompt_prioritizes_ocr_emphasis() -> None:
     assert "do not discard them as routine noise" in prompt
 
 
+def test_format_ocr_prompt_force_type_routes_to_pdf_context() -> None:
+    """A forced prompt type selects the pdf category even when a same-named one exists."""
+    page_metadata = PageMetadata(
+        file_name="document.pdf",
+        page_index=0,
+        page_id="pdf1",
+        notebook_create_time=None,
+    )
+
+    prompt = format_ocr_prompt(page_metadata, force_type="pdf")
+
+    assert "Annotated PDF Transcription Context" in prompt
+    # The shared common legend is still included for the emphasis rules.
+    assert "Handwritten Emphasis" in prompt
+
+
+def test_format_ocr_prompt_pdf_filename_uses_generic_routing_without_force() -> None:
+    """Without force_type, a PDF filename falls back to the default OCR prompt."""
+    page_metadata = PageMetadata(
+        file_name="document.pdf",
+        page_index=0,
+        page_id="pdf1",
+        notebook_create_time=None,
+    )
+
+    prompt = format_ocr_prompt(page_metadata)
+
+    assert "Annotated PDF Transcription Context" not in prompt
+
+
+def test_format_summary_prompt_pdf_type_uses_pdf_guidance() -> None:
+    prompt = format_summary_prompt("Page content", custom_type="pdf")
+
+    assert "Annotated PDF Summary" in prompt
+    assert "Lead with the reader's emphasis" in prompt
+    assert "Document text is context" in prompt
+
+
 def test_format_ocr_prompt_routes_by_page_style_when_filename_has_no_custom_prompt(
     tmp_path: Path,
 ) -> None:
