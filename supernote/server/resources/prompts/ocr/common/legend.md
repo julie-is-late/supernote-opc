@@ -20,7 +20,7 @@ Preserve emphasis the author adds to handwritten text using Markdown around only
 - **Noticeably thicker pen**: If a word or phrase is deliberately written with a clearly heavier pen stroke than the surrounding writing, transcribe it as `**important text**`. Ignore small, incidental variations in handwriting pressure.
 - **Underline**: If a word or phrase is visibly underlined, transcribe it as `**important text**`. Do not treat a horizontal line crossing through text as an underline; crossed-out text uses the strikethrough rule below.
 
-Do not transcribe the marker stroke or underline as words. Apply these markers only when the visual emphasis is clear, and do not infer emphasis from the meaning of the words.
+These markers mean "the author considers this important". The `**...**` you add is formatting you apply to words that are already on the page; it is not content you introduce. Add it only where you can see a physical emphasis mark (a highlighter stroke, a deliberately heavier pen stroke, or an underline) — never bold text just because it seems important to read, and never leave text unmarked when such a mark is clearly present. Any other symbols written on the page are transcribed like any other content.
 
 ## Transcription Formatting Rules
 1. **Do Not Rephrase or Summarize**: Write down the exact words written. Do not correct grammar, do not expand abbreviations, and do not add conversational explanations.

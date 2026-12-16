@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
-import json
 import math
 import threading
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pypdfium2 as pdfium
@@ -22,9 +18,9 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
 from sqlalchemy import select
 
-from supernote.notebook.converter import ImageConverter
+from supernote.notebook.exceptions import SupernoteLibException
 from supernote.notebook.fileformat import Notebook
-from supernote.notebook.parser import load, parse_metadata
+from supernote.notebook.mark import MarkHighlight, MarkSidecar, load_mark_sidecar
 from supernote.notebook.schema import SupernoteMetadata
 from supernote.server.constants import USER_DATA_BUCKET
 from supernote.server.db.models.file import UserFileDO
@@ -46,6 +42,11 @@ class PdfMarkFiles:
 def is_pdf_filename(file_name: str) -> bool:
     """Return whether ``file_name`` is a PDF, excluding `.pdf.mark` sidecars."""
     return file_name.lower().endswith(".pdf")
+
+
+def is_annotated_pdf_filename(file_name: str) -> bool:
+    """Return whether ``file_name`` names a PDF document (including `.pdf.mark` sidecars)."""
+    return file_name.lower().endswith((".pdf", ".pdf.mark"))
 
 
 async def get_pdf_mark_files(
@@ -128,16 +129,55 @@ async def get_paired_pdf_id_for_mark(
         ).scalar_one_or_none()
 
 
+async def find_paired_pdf_id_by_name(
+    session_manager: DatabaseSessionManager,
+    *,
+    user_id: int,
+    mark_name: str,
+) -> int | None:
+    """Find a still-active same-user PDF named `<mark_name>` minus the `.mark` suffix.
+
+    Used during recycle-bin purges, when the `.pdf.mark` row itself may already be
+    deleted but its paired PDF may still need its processing artifacts cleaned up.
+    Returns `None` when no active PDF with the matching name exists.
+    """
+    if not mark_name.lower().endswith(".pdf.mark"):
+        return None
+    pdf_name = mark_name[: -len(".mark")]
+    async with session_manager.session() as session:
+        return (
+            await session.execute(
+                select(UserFileDO.id).where(
+                    UserFileDO.user_id == user_id,
+                    UserFileDO.file_name == pdf_name,
+                    UserFileDO.is_active == "Y",
+                    UserFileDO.is_folder == "N",
+                )
+            )
+        ).scalar_one_or_none()
+
+
 PDF_MARK_MAX_DIMENSION = 2048
 PDF_MARK_MAX_PAGES = 1000
 PDF_MARK_MAX_PAGE_POINTS = 20_000
-_MAX_HIGHLIGHT_BLOCK_BYTES = 16 * 1024 * 1024
 _PDFIUM_LOCK = threading.Lock()
 
 
 def _read_mark_metadata(mark_path: str | Path) -> SupernoteMetadata:
-    with open(mark_path, "rb") as stream:
-        return parse_metadata(stream, policy="loose")
+    return _load_mark_sidecar(mark_path).metadata
+
+
+def _load_mark_sidecar(mark_path: str | Path) -> MarkSidecar:
+    """Load and FILE_TYPE-validate a sidecar, mapping library errors to ValueError.
+
+    The server surfaces user-facing parse failures as `ValueError`; the notebook
+    library raises its own exception hierarchy instead. Uses the loose parse policy
+    to match the server's previous direct `parse_metadata` behavior.
+    """
+    try:
+        return load_mark_sidecar(mark_path, policy="loose")
+    except SupernoteLibException as err:
+        raise ValueError(str(err)) from err
 
 
 def pdf_mark_page_identities(
@@ -185,18 +225,15 @@ def render_pdf_marked_page(
             try:
                 page_width, page_height = map(float, pdf_page.get_size())
                 _validate_page_dimensions(page_width, page_height, page_index)
-                mark_metadata = _read_mark_metadata(mark_path)
-                mark_notebook = Notebook(mark_metadata)
-                mark_page_index = _mark_page_index(mark_notebook, page_index)
-                annotations = _read_highlight_annotations(mark_path, mark_metadata)
+                sidecar = _load_mark_sidecar(mark_path)
+                mark_page_index = sidecar.pdf_page_index_for(page_index)
+                annotations = sidecar.highlights_for(page_index)
                 overlay, canvas_points, page_offset, scale = _render_mark_overlay(
                     page_width,
                     page_height,
-                    mark_path,
-                    mark_metadata,
-                    mark_notebook,
+                    sidecar,
                     mark_page_index,
-                    annotations.get(page_index, ()),
+                    annotations,
                     max_dimension=max_dimension,
                 )
 
@@ -230,9 +267,7 @@ def merge_pdf_marked_document(
     max_dimension: int = PDF_MARK_MAX_DIMENSION,
 ) -> bytes:
     """Keep original PDF content and place a transparent mark image above each marked page."""
-    mark_metadata = _read_mark_metadata(mark_path)
-    mark_notebook = Notebook(mark_metadata)
-    annotations = _read_highlight_annotations(mark_path, mark_metadata)
+    sidecar = _load_mark_sidecar(mark_path)
     reader = PdfReader(pdf_path, strict=False)
     _validate_pdf_reader(reader)
     writer = PdfWriter(clone_from=pdf_path)
@@ -244,17 +279,15 @@ def merge_pdf_marked_document(
         page_width = float(source_box.width)
         page_height = float(source_box.height)
         _validate_page_dimensions(page_width, page_height, page_index)
-        mark_page_index = _mark_page_index(mark_notebook, page_index)
-        page_annotations = annotations.get(page_index, ())
+        mark_page_index = sidecar.pdf_page_index_for(page_index)
+        page_annotations = sidecar.highlights_for(page_index)
         if mark_page_index is None and not page_annotations:
             continue
 
         overlay, canvas_points, page_offset, _ = _render_mark_overlay(
             page_width,
             page_height,
-            mark_path,
-            mark_metadata,
-            mark_notebook,
+            sidecar,
             mark_page_index,
             page_annotations,
             max_dimension=max_dimension,
@@ -317,73 +350,6 @@ def _point_size_to_pixels(points: tuple[float, float], scale: float) -> tuple[in
     return (max(1, round(points[0] * scale)), max(1, round(points[1] * scale)))
 
 
-def _mark_page_index(notebook: Notebook, pdf_page_index: int) -> int | None:
-    """Map a 0-based PDF page to its `.mark` page (0-based within the mark).
-
-    Prefers an explicit footer `PAGE<N>` (`document_page`) match. When a mark
-    page omits `sourcePage`, fall back to the positional page whose index equals
-    the PDF page, so annotations on opening pages are not silently dropped.
-    """
-    target = pdf_page_index + 1
-    for page in notebook.pages:
-        if page.document_page == target and page.page_number is not None:
-            return page.page_number
-    for page in notebook.pages:
-        if page.document_page is None and page.page_number == pdf_page_index:
-            return page.page_number
-    return None
-
-
-def _read_highlight_annotations(
-    mark_path: str | Path,
-    metadata: SupernoteMetadata,
-) -> dict[int, tuple[Mapping[str, Any], ...]]:
-    address_value = metadata.header.highlight_info
-    if not address_value or address_value in {"0", "none"}:
-        return {}
-    try:
-        address = int(address_value)
-    except ValueError as err:
-        raise ValueError("Invalid HIGHLIGHTINFO address in mark file") from err
-    if address <= 0:
-        return {}
-
-    with open(mark_path, "rb") as stream:
-        stream.seek(0, io.SEEK_END)
-        file_size = stream.tell()
-        if address + 4 > file_size:
-            raise ValueError("HIGHLIGHTINFO address is outside the mark file")
-        stream.seek(address)
-        block_size = int.from_bytes(stream.read(4), "little")
-        if (
-            block_size > _MAX_HIGHLIGHT_BLOCK_BYTES
-            or address + 4 + block_size > file_size
-        ):
-            raise ValueError("Invalid HIGHLIGHTINFO block size")
-        encoded = stream.read(block_size)
-
-    try:
-        padded = encoded + b"=" * (-len(encoded) % 4)
-        decoded = base64.b64decode(padded, altchars=b"-_", validate=True)
-        raw_annotations = json.loads(decoded)
-    except (ValueError, json.JSONDecodeError) as err:
-        raise ValueError("Unable to decode HIGHLIGHTINFO annotations") from err
-    if not isinstance(raw_annotations, dict):
-        raise ValueError("HIGHLIGHTINFO must contain a page-to-annotations object")
-
-    annotations: dict[int, tuple[Mapping[str, Any], ...]] = {}
-    for raw_page_index, raw_page_annotations in raw_annotations.items():
-        if not isinstance(raw_page_index, str) or not raw_page_index.isdecimal():
-            continue
-        page_index = int(raw_page_index)
-        if not isinstance(raw_page_annotations, list):
-            continue
-        annotations[page_index] = tuple(
-            item for item in raw_page_annotations if isinstance(item, Mapping)
-        )
-    return annotations
-
-
 def _canvas_geometry(
     page_width: float,
     page_height: float,
@@ -418,11 +384,9 @@ def _canvas_geometry(
 def _render_mark_overlay(
     page_width: float,
     page_height: float,
-    mark_path: str | Path,
-    metadata: SupernoteMetadata,
-    mark_notebook: Notebook,
+    sidecar: MarkSidecar,
     mark_page_index: int | None,
-    annotations: tuple[Mapping[str, Any], ...],
+    annotations: tuple[MarkHighlight, ...],
     *,
     max_dimension: int,
 ) -> tuple[
@@ -434,7 +398,7 @@ def _render_mark_overlay(
     canvas_points, page_offset, scale = _canvas_geometry(
         page_width,
         page_height,
-        mark_notebook,
+        sidecar.notebook,
         mark_page_index,
         max_dimension,
     )
@@ -452,20 +416,12 @@ def _render_mark_overlay(
         )
 
     if mark_page_index is not None:
-        with open(mark_path, "rb") as stream:
-            loaded_mark = load(
-                stream,
-                metadata=metadata,
-                policy="loose",
-                page_number=mark_page_index,
-            )
-        mark_rgb = ImageConverter(loaded_mark).convert(mark_page_index).convert("RGB")
+        mark_rgb = sidecar.page(mark_page_index).ink_image()
         mark_rgba = _white_to_alpha(mark_rgb, canvas_size)
         overlay = Image.alpha_composite(overlay, mark_rgba)
 
-    if overlay is not None and overlay.getbbox() is None:
-        overlay = None
-    return overlay, canvas_points, page_offset, scale
+    result: Image.Image | None = None if overlay.getbbox() is None else overlay
+    return result, canvas_points, page_offset, scale
 
 
 def _white_to_alpha(image: Image.Image, size: tuple[int, int]) -> Image.Image:
@@ -489,31 +445,17 @@ def _white_to_alpha(image: Image.Image, size: tuple[int, int]) -> Image.Image:
 
 def _draw_highlight_annotations(
     draw: ImageDraw.ImageDraw,
-    annotations: tuple[Mapping[str, Any], ...],
+    annotations: tuple[MarkHighlight, ...],
     page_width: float,
     page_height: float,
     page_offset: tuple[float, float],
     scale: float,
 ) -> None:
     for annotation in annotations:
-        annotation_type = annotation.get("annotationType")
-        color_type = annotation.get("colorType", 0)
-        rects = annotation.get("mupdfRectList")
-        if annotation_type not in (0, 1) or not isinstance(rects, list):
-            continue
+        annotation_type = annotation.annotation_type
+        color_type = annotation.color_type
         color = (255, 0, 0, 110) if color_type == 4 else (255, 230, 0, 105)
-        for rect in rects:
-            if not isinstance(rect, Mapping):
-                continue
-            try:
-                x0 = float(rect["x0"])
-                x1 = float(rect["x1"])
-                y0 = float(rect["y0"])
-                y1 = float(rect["y1"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if not all(math.isfinite(value) for value in (x0, x1, y0, y1)):
-                continue
+        for x0, y0, x1, y1 in annotation.rects:
             x0 = min(max(x0, 0), page_width)
             x1 = min(max(x1, 0), page_width)
             y0 = min(max(y0, 0), page_height)

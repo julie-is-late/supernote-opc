@@ -55,6 +55,7 @@ from supernote.server.utils.paths import (
     get_ai_summaries_group_id,
     get_summary_id,
 )
+from supernote.server.utils.pdf_mark import is_annotated_pdf_filename
 
 from . import SUMMARY_CONFIG_KEY
 from .chunking import (
@@ -402,6 +403,8 @@ class SummaryModule(ProcessorModule):
             or file_do.file_name
         )
         custom_type = Path(file_do.file_name).stem.lower()
+        if is_annotated_pdf_filename(file_do.file_name):
+            custom_type = "pdf"
 
         chunks = partition_pages(
             formatted_pages,

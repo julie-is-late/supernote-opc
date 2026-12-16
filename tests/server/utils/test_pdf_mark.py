@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
 import struct
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
+import pypdfium2 as pdfium
 import pytest
 from PIL import Image, ImageDraw
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 from reportlab.pdfgen.canvas import Canvas
 
 import supernote.server.utils.pdf_mark as pdf_mark
+from supernote.notebook import exceptions
 from supernote.notebook.fileformat import Notebook
+from supernote.notebook.mark import MarkHighlight, load_mark_sidecar
 from supernote.notebook.parser import parse_metadata
 from supernote.server.utils.pdf_mark import (
     _draw_highlight_annotations,
@@ -85,16 +89,18 @@ def test_highlight_and_underline_annotations_render_on_overlay() -> None:
     _draw_highlight_annotations(
         ImageDraw.Draw(overlay, "RGBA"),
         (
-            {
-                "annotationType": 0,
-                "colorType": 0,
-                "mupdfRectList": [{"x0": 10, "x1": 40, "y0": 20, "y1": 30}],
-            },
-            {
-                "annotationType": 1,
-                "colorType": 4,
-                "mupdfRectList": [{"x0": 50, "x1": 80, "y0": 40, "y1": 50}],
-            },
+            MarkHighlight(
+                page=0,
+                annotation_type=0,
+                color_type=0,
+                rects=((10.0, 20.0, 40.0, 30.0),),
+            ),
+            MarkHighlight(
+                page=0,
+                annotation_type=1,
+                color_type=4,
+                rects=((50.0, 40.0, 80.0, 50.0),),
+            ),
         ),
         100,
         100,
@@ -106,45 +112,31 @@ def test_highlight_and_underline_annotations_render_on_overlay() -> None:
     assert overlay.getpixel((60, 50)) == (255, 0, 0, 220)
 
 
-def test_render_decodes_highlight_info_from_mark_file(tmp_path: Path) -> None:
-    pdf_path = tmp_path / "source.pdf"
-    pdf_path.write_bytes(_make_pdf())
+def test_real_highlightinfo_fixture_renders_over_pdf_text() -> None:
+    """Decode and render real device highlights over their original PDF text."""
+    pdf_path = Path("tests/testdata/bad_julie/highlightinfo test.pdf")
+    mark_path = pdf_path.with_name(f"{pdf_path.name}.mark")
+    sidecar = load_mark_sidecar(mark_path)
+    assert sidecar.highlights
 
-    metadata = pdf_mark._read_mark_metadata(MARK_PATH)
-    mark_bytes = MARK_PATH.read_bytes()
-    encoded_annotations = base64.b64encode(
-        json.dumps(
-            {
-                "0": [
-                    {
-                        "annotationType": 0,
-                        "colorType": 0,
-                        "mupdfRectList": [{"x0": 300, "x1": 450, "y0": 200, "y1": 230}],
-                    }
-                ]
-            }
-        ).encode()
-    )
-    mark_path = tmp_path / "source.pdf.mark"
-    mark_path.write_bytes(
-        mark_bytes + struct.pack("<I", len(encoded_annotations)) + encoded_annotations
-    )
-    metadata.header.highlight_info = str(len(mark_bytes))
-
-    with patch.object(pdf_mark, "_read_mark_metadata", return_value=metadata):
-        image_bytes = render_pdf_marked_page(pdf_path, mark_path, 0, max_dimension=512)
-
-    with Image.open(BytesIO(image_bytes)).convert("RGB") as image:
-        scale = image.height / 816
-        assert image.getpixel((round(375 * scale), round(227 * scale))) == (
-            255,
-            245,
-            150,
+    with Image.open(
+        BytesIO(render_pdf_marked_page(pdf_path, mark_path, 0, max_dimension=512))
+    ).convert("RGB") as image:
+        x0, y0, x1, y1 = sidecar.highlights[0].rects[0]
+        left, right = int(x0 / 612 * image.width), int(x1 / 612 * image.width)
+        top, bottom = int(y0 / 792 * image.height), int(y1 / 792 * image.height)
+        midpoint = image.getpixel(((left + right) // 2, (top + bottom) // 2))
+        assert isinstance(midpoint, tuple)
+        assert midpoint[0] > midpoint[2] and midpoint[1] > midpoint[2]
+        dark_text_pixels = sum(
+            1
+            for y in range(top, bottom)
+            for x in range(left, right)
+            if isinstance(pixel := image.getpixel((x, y)), tuple)
+            and all(channel < 150 for channel in pixel)
         )
-        assert image.getpixel((round(250 * scale), round(227 * scale))) == (
-            255,
-            255,
-            255,
+        assert dark_text_pixels > 20, (
+            "original PDF text is not legible beneath the device highlight"
         )
 
 
@@ -162,23 +154,40 @@ def _load_mark_notebook(mark_path: Path) -> Notebook:
         return Notebook(parse_metadata(stream, policy="loose"))
 
 
+def test_read_mark_metadata_rejects_wrong_file_type(tmp_path: Path) -> None:
+    """A `.note` renamed to `.pdf.mark` is rejected instead of parsed as annotations."""
+    note_path = Path("tests/testdata/nelinory/A5X_TestNote_2.11.26.note")
+    wrong_type_path = tmp_path / "notareal.pdf.mark"
+    wrong_type_path.write_bytes(note_path.read_bytes())
+
+    with pytest.raises(exceptions.UnsupportedFileFormat, match="FILE_TYPE"):
+        load_mark_sidecar(wrong_type_path)
+
+
+def test_read_mark_metadata_accepts_genuine_mark_sidecar() -> None:
+    """The real `.pdf.mark` fixture parses and reports FILE_TYPE=MARK."""
+    sidecar = load_mark_sidecar(MARK_PATH)
+    assert sidecar.file_type == "MARK"
+    assert len(sidecar.pages) >= 1
+
+
 def test_mark_page_index_prefers_explicit_source_page() -> None:
-    notebook = _load_mark_notebook(MARK_PATH)
+    sidecar = load_mark_sidecar(MARK_PATH)
     # Explicit PAGE1/PAGE2 -> direct mapping, first PDF page to mark page 0.
-    assert pdf_mark._mark_page_index(notebook, 0) == 0
-    assert pdf_mark._mark_page_index(notebook, 1) == 1
+    assert sidecar.pdf_page_index_for(0) == 0
+    assert sidecar.pdf_page_index_for(1) == 1
 
 
 def test_mark_page_index_falls_back_when_source_page_missing() -> None:
     """When a `.mark` page omits `sourcePage`, map by position (page_index + 1)."""
-    notebook = _load_mark_notebook(MARK_PATH)
-    for page in notebook.pages:
+    sidecar = load_mark_sidecar(MARK_PATH)
+    for page in sidecar.notebook.pages:
         page._document_page = None
     # Both pages now lack document_page: positional fallback maps PDF page i -> mark page i.
-    assert pdf_mark._mark_page_index(notebook, 0) == 0
-    assert pdf_mark._mark_page_index(notebook, 1) == 1
+    assert sidecar.pdf_page_index_for(0) == 0
+    assert sidecar.pdf_page_index_for(1) == 1
     # Out of range still returns None.
-    assert pdf_mark._mark_page_index(notebook, 2) is None
+    assert sidecar.pdf_page_index_for(2) is None
 
 
 def _count_ink_in_band(
@@ -206,9 +215,9 @@ def test_missing_source_page_annotations_are_not_dropped(tmp_path: Path) -> None
     """
     pdf_path = tmp_path / "source.pdf"
     pdf_path.write_bytes(_make_pdf())
-    meta = pdf_mark._read_mark_metadata(MARK_PATH)
-    meta.footer.page_addresses = {}
-    with patch.object(pdf_mark, "_read_mark_metadata", return_value=meta):
+    sidecar = load_mark_sidecar(MARK_PATH)
+    sidecar.metadata.footer.page_addresses = {}
+    with patch.object(pdf_mark, "_load_mark_sidecar", return_value=sidecar):
         rendered = Image.open(
             BytesIO(render_pdf_marked_page(pdf_path, MARK_PATH, 0, max_dimension=512))
         ).convert("RGB")
@@ -223,12 +232,20 @@ def test_missing_source_page_annotations_are_not_dropped(tmp_path: Path) -> None
 
 
 def _make_rotated_pdf(rotation: int) -> bytes:
-    output = BytesIO()
-    canvas = Canvas(output, pagesize=(612, 792))
-    canvas.setPageRotation(rotation)
+    content = BytesIO()
+    canvas = Canvas(content, pagesize=(612, 792))
     canvas.drawString(72, 720, "Rotated PDF text")
     canvas.showPage()
     canvas.save()
+
+    reader = PdfReader(BytesIO(content.getvalue()))
+    page = reader.pages[0]
+    if rotation:
+        page.rotate(rotation)
+    writer = PdfWriter()
+    writer.add_page(page)
+    output = BytesIO()
+    writer.write(output)
     return output.getvalue()
 
 
@@ -247,21 +264,36 @@ def test_merge_keeps_text_on_rotated_pages(tmp_path: Path, rotation: int) -> Non
 
 
 def test_merge_rotated_page_overlay_covers_visible_area(tmp_path: Path) -> None:
-    """On a 90-degree page, the mark overlay still lands inside the rendered page.
+    """The known handwritten label remains horizontal in a mark-only region.
 
-    The '★ Testing annotations' label should still appear in the top band of the
-    rendered output even with /Rotate 90.
+    The source PDF text is rotated and appears at the right edge after `/Rotate 90`;
+    the sidecar's "Testing annotations" label should remain near the top-center.
+    Checking its bounding-box aspect ratio distinguishes actual overlay ink from
+    the rotated base text, unlike a generic non-white-pixel count.
     """
     pdf_path = tmp_path / "rotated90.pdf"
     pdf_path.write_bytes(_make_rotated_pdf(90))
-    rendered = Image.open(
-        BytesIO(render_pdf_marked_page(pdf_path, MARK_PATH, 0, max_dimension=512))
-    ).convert("RGB")
-    # Some ink must exist somewhere in the render (annotation not clipped away).
-    assert (
-        _count_ink_in_band(rendered, 0.0, 0.5) > 20
-        or _count_ink_in_band(rendered, 0.5, 1.0) > 20
-    ), "no annotation ink found on the rotated page"
+    merged_path = tmp_path / "rotated90-merged.pdf"
+    merged_path.write_bytes(
+        merge_pdf_marked_document(pdf_path, MARK_PATH, max_dimension=512)
+    )
+    with pdfium.PdfDocument(str(merged_path)) as document:
+        rendered = document[0].render(scale=0.6).to_pil().convert("RGB")
+
+    x0, x1 = int(rendered.width * 0.25), int(rendered.width * 0.75)
+    y0, y1 = int(rendered.height * 0.06), int(rendered.height * 0.25)
+    dark_pixels = [
+        (x, y)
+        for y in range(y0, y1)
+        for x in range(x0, x1)
+        if all(channel < 180 for channel in rendered.getpixel((x, y)))
+    ]
+    assert len(dark_pixels) > 100, "mark label missing from its expected region"
+    ink_width = max(x for x, _ in dark_pixels) - min(x for x, _ in dark_pixels)
+    ink_height = max(y for _, y in dark_pixels) - min(y for _, y in dark_pixels)
+    assert ink_width > 3 * ink_height, (
+        f"mark label appears rotated/clipped: width={ink_width}, height={ink_height}"
+    )
 
 
 def test_letterbox_computes_offset_for_non_4_3_pdf() -> None:
@@ -337,7 +369,13 @@ def test_bad_julie_merged_pdf_preserves_text() -> None:
 
 
 def test_highlight_band_is_light_tint_over_white(tmp_path: Path) -> None:
-    """A semitransparent highlight reads as a light tint over a blank page."""
+    """A semitransparent highlight tints the page but keeps underlying text legible.
+
+    The band deliberately crosses the known base-PDF text line ("Selectable
+    original PDF text" at y~720pt, x=72..~270pt): glyph strokes must survive as
+    visibly darker pixels inside the tinted band, proving the highlight does not
+    occlude the document text beneath it.
+    """
     pdf_path = tmp_path / "source.pdf"
     pdf_path.write_bytes(_make_pdf())
     mark_bytes = MARK_PATH.read_bytes()
@@ -348,21 +386,32 @@ def test_highlight_band_is_light_tint_over_white(tmp_path: Path) -> None:
                     {
                         "annotationType": 0,
                         "colorType": 0,
-                        # Band in the blank lower half of the page (text sits at y~72).
-                        "mupdfRectList": [{"x0": 60, "x1": 560, "y0": 400, "y1": 460}],
+                        # MuPDF coordinates are top-origin; the text renders around y=72.
+                        "mupdfRectList": [{"x0": 60, "x1": 560, "y0": 62, "y1": 86}],
                     }
                 ]
             }
         ).encode()
     )
-    metadata = pdf_mark._read_mark_metadata(MARK_PATH)
-    metadata.header.highlight_info = str(len(mark_bytes))
+    # Inject the band through the loader seam: highlights live on the sidecar
+    # object, and the raw file header stays stale.
+    metadata_sidecar = dataclasses.replace(
+        load_mark_sidecar(MARK_PATH, policy="loose"),
+        highlights=(
+            MarkHighlight(
+                page=0,
+                annotation_type=0,
+                color_type=0,
+                rects=((60.0, 62.0, 560.0, 86.0),),
+            ),
+        ),
+    )
     mark_path = tmp_path / "highlight.pdf.mark"
     mark_path.write_bytes(mark_bytes + struct.pack("<I", len(encoded)) + encoded)
 
     # Disable the fixture's real ink so only the injected highlight band is drawn.
     with (
-        patch.object(pdf_mark, "_read_mark_metadata", return_value=metadata),
+        patch.object(pdf_mark, "_load_mark_sidecar", return_value=metadata_sidecar),
         patch.object(
             pdf_mark,
             "_white_to_alpha",
@@ -373,9 +422,10 @@ def test_highlight_band_is_light_tint_over_white(tmp_path: Path) -> None:
             BytesIO(render_pdf_marked_page(pdf_path, mark_path, 0, max_dimension=512))
         ).convert("RGB")
 
-    # Center of the band: yellow tint over white -> high R/G, lowered blue.
-    cy = int(430 / 792 * rendered.height)
-    pixel = rendered.getpixel((rendered.width // 2, cy))
+    # Inside the band away from glyphs: yellow tint over white -> high R/G, lowered B.
+    cy = int(72 / 792 * rendered.height)
+    sample_x = int(500 / 612 * rendered.width)
+    pixel = rendered.getpixel((sample_x, cy))
     assert isinstance(pixel, tuple)
     assert pixel[0] > pixel[2] and pixel[1] > pixel[2], (
         f"expected a yellowish tint in the band: {pixel}"
@@ -384,6 +434,22 @@ def test_highlight_band_is_light_tint_over_white(tmp_path: Path) -> None:
     assert pixel[0] >= 255 and pixel[1] >= 230, (
         f"highlight occluded the page too strongly: {pixel}"
     )
+    # Glyph strokes of the base-PDF text must remain visible inside the band:
+    # sample the known text column range and require dark pixels.
+    text_x0 = int(72 / 612 * rendered.width)
+    text_x1 = int(300 / 612 * rendered.width)
+    band_top = int(62 / 792 * rendered.height)
+    band_bottom = int(86 / 792 * rendered.height)
+    dark_glyph_pixels = 0
+    for y in range(band_top, band_bottom):
+        for x in range(text_x0, text_x1):
+            pixel = rendered.getpixel((x, y))
+            if isinstance(pixel, tuple) and all(channel < 200 for channel in pixel):
+                dark_glyph_pixels += 1
+    assert dark_glyph_pixels > 20, (
+        f"base-PDF text is not legible beneath the highlight "
+        f"({dark_glyph_pixels} dark glyph pixels found)"
+    )
     # A point just outside the band (still blank page) stays plain white.
-    outside = rendered.getpixel((rendered.width // 2, int(500 / 792 * rendered.height)))
+    outside = rendered.getpixel((rendered.width // 2, int(120 / 792 * rendered.height)))
     assert outside == (255, 255, 255), "area outside the highlight must stay white"

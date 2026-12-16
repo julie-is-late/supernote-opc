@@ -6,6 +6,7 @@ import io
 import re
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from pypdf import PdfReader
@@ -41,6 +42,7 @@ from supernote.server.utils.paths import (
     get_conversion_pdf_path,
     get_summary_handwriting_prefix,
 )
+from supernote.server.utils.pdf_mark import merge_pdf_marked_document
 from tests.server.components.conftest import LoadComponents
 
 
@@ -96,6 +98,68 @@ async def test_convert_pdf_mark_to_pdf_preserves_original_text(
     assert blob.file_name == "Reading-annotated.pdf"
     merged = PdfReader(io.BytesIO(await _read(blob_storage, blob.storage_key)))
     assert "Selectable original PDF text" in merged.pages[0].extract_text()
+
+
+async def test_convert_pdf_mark_to_pdf_skips_merge_when_cache_is_current(
+    conversion_service: ConversionService,
+    session_manager: DatabaseSessionManager,
+    blob_storage: BlobStorage,
+    test_user_id: int,
+) -> None:
+    """Repeat conversions with unchanged revisions must not re-merge the document."""
+    pdf_id = 5021
+    pdf_key = "pdf_mark_cache_5021.pdf"
+    mark_key = "pdf_mark_cache_5021.pdf.mark"
+    pdf_buffer = io.BytesIO()
+    canvas = Canvas(pdf_buffer, pagesize=(612, 792))
+    canvas.drawString(72, 720, "Selectable original PDF text")
+    canvas.save()
+    await blob_storage.put(USER_DATA_BUCKET, pdf_key, pdf_buffer.getvalue())
+    mark_path = Path("tests/testdata/nelinory/A5X_TestNote.pdf.mark")
+    await blob_storage.put(USER_DATA_BUCKET, mark_key, mark_path.read_bytes())
+    async with session_manager.session() as session:
+        session.add_all(
+            [
+                UserFileDO(
+                    id=pdf_id,
+                    user_id=test_user_id,
+                    directory_id=0,
+                    file_name="CachedReading.pdf",
+                    is_folder="N",
+                    storage_key=pdf_key,
+                    md5="pdf-md5-cache",
+                ),
+                UserFileDO(
+                    id=pdf_id + 1,
+                    user_id=test_user_id,
+                    directory_id=0,
+                    file_name="CachedReading.pdf.mark",
+                    is_folder="N",
+                    storage_key=mark_key,
+                    md5="mark-md5-cache",
+                ),
+            ]
+        )
+        await session.commit()
+
+    with patch(
+        "supernote.server.components.conversion.service.merge_pdf_marked_document",
+        wraps=merge_pdf_marked_document,
+    ) as merge_spy:
+        await conversion_service.convert_pdf_mark_to_pdf("test@example.com", pdf_id)
+        assert merge_spy.call_count == 1
+        # Second call: same (pdf_md5, mark_md5) revision -> cache hit, no re-merge.
+        await conversion_service.convert_pdf_mark_to_pdf("test@example.com", pdf_id)
+        assert merge_spy.call_count == 1
+
+        # New mark revision -> cache key changes, merge runs again.
+        async with session_manager.session() as session:
+            mark_row = await session.get(UserFileDO, pdf_id + 1)
+            assert mark_row is not None
+            mark_row.md5 = "mark-md5-cache-rotated"
+            await session.commit()
+        await conversion_service.convert_pdf_mark_to_pdf("test@example.com", pdf_id)
+        assert merge_spy.call_count == 2
 
 
 @pytest.fixture

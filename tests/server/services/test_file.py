@@ -1559,9 +1559,10 @@ async def test_rename_item_to_same_name_is_noop(
         user, "same.note", "", md5, "same_name_blob"
     )
 
-    moved_events: list[Event] = []
+    moved_events: list[VfsItemMovedEvent] = []
 
     async def capture(event: Event) -> None:
+        assert isinstance(event, VfsItemMovedEvent)
         moved_events.append(event)
 
     event_bus.subscribe(VfsItemMovedEvent, capture)
@@ -1616,9 +1617,10 @@ async def test_rename_pdf_mark_pair_is_atomic_and_publishes_both_moves(
         entities.append(await file_service.finish_upload(user, name, "", md5, key))
     pdf, mark, _ = entities
 
-    moved_events: list[Event] = []
+    moved_events: list[VfsItemMovedEvent] = []
 
     async def capture(event: Event) -> None:
+        assert isinstance(event, VfsItemMovedEvent)
         moved_events.append(event)
 
     event_bus.subscribe(VfsItemMovedEvent, capture)
