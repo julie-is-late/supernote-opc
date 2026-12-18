@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ref } from 'vue';
 import { logout, setToken } from '../../supernote/server/static/js/api/http.js';
 import { normalizeTitleTranscripts } from '../../supernote/server/static/js/api/notes.js';
 import ActivityPanel from '../../supernote/server/static/js/components/ActivityPanel.js';
@@ -9,6 +10,7 @@ import DigestCard from '../../supernote/server/static/js/components/digests/Dige
 import FileBrowserPanel, {
     compareItems,
 } from '../../supernote/server/static/js/components/FileBrowserPanel.js';
+import FileViewer from '../../supernote/server/static/js/components/FileViewer.js';
 import NewDocumentModal, {
     resolveDefaultDirectoryPath,
     titleFromFilename,
@@ -43,13 +45,13 @@ import WikiPageReader, {
 } from '../../supernote/server/static/js/components/wiki/WikiPageReader.js';
 import WikiSidebar from '../../supernote/server/static/js/components/wiki/WikiSidebar.js';
 import {
-    expandPdfMarkSourceIds,
-    groupPdfMarkFiles,
-} from '../../supernote/server/static/js/utils/pdfMark.js';
-import {
     loadServerFeatures,
     resetServerFeatures,
 } from '../../supernote/server/static/js/composables/useServerFeatures.js';
+import {
+    expandPdfMarkSourceIds,
+    groupPdfMarkFiles,
+} from '../../supernote/server/static/js/utils/pdfMark.js';
 import { mountComposable } from './helpers/vue_test_scope.mjs';
 
 test('noteMeta.js: parseSafeHttpUrl, categories, page styles, link labels, and merged transcript pages', () => {
@@ -204,18 +206,77 @@ test('pdfMark.js: pairs only exact PDF sidecars and expands logical selections',
     ];
 
     const grouped = groupPdfMarkFiles(files);
-    assert.deepEqual(grouped.map((file) => file.name), [
-        'Paper.pdf',
-        'Loose.pdf.mark',
-        'Folder',
-        'Case.PDF',
-    ]);
+    assert.deepEqual(
+        grouped.map((file) => file.name),
+        ['Paper.pdf', 'Loose.pdf.mark', 'Folder', 'Case.PDF'],
+    );
     assert.equal(grouped[0].isPdfMarked, true);
     assert.equal(grouped[0].pdfMarkFileId, '2');
-    assert.deepEqual(
-        expandPdfMarkSourceIds(grouped, ['1', '3', '4']),
-        ['1', '2', '3', '4'],
-    );
+    assert.deepEqual(expandPdfMarkSourceIds(grouped, ['1', '3', '4']), ['1', '2', '3', '4']);
+});
+
+test('FileViewer.js: reloads content when a PDF gains its .pdf.mark pairing in place', async () => {
+    const origFetch = globalThis.fetch;
+    const origWindow = globalThis.window;
+    const markUrls = [];
+    // Emulate Vue's automatic prop unwrapping: the component reads `props.file`
+    // as the reactive file object itself, which the router swaps in place on refresh.
+    const fileRef = ref({ id: '788898670727660012', name: 'Paper.pdf', isDirectory: false });
+    const props = /** @type {any} */ ({});
+    Object.defineProperty(props, 'file', {
+        get: () => fileRef.value,
+        set: (next) => {
+            fileRef.value = next;
+        },
+    });
+    props.initialPage = null;
+    props.pageJumpSeq = 0;
+    props.parentFolderName = 'Files';
+
+    globalThis.window = /** @type {any} */ ({
+        addEventListener() {},
+        removeEventListener() {},
+        innerWidth: 1360,
+    });
+    setToken('tok-pdfmark');
+    globalThis.fetch = async (url, init) => {
+        const body = init?.body ? JSON.parse(init.body) : {};
+        if (url === '/api/file/download/url') {
+            return new Response(JSON.stringify({ url: 'http://localhost/plain.pdf' }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+        if (url === '/api/file/pdf/mark/to/pdf') {
+            markUrls.push(String(body.id));
+            return new Response(JSON.stringify({ url: 'http://localhost/annotated.pdf' }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+        return new Response(JSON.stringify({ success: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    };
+
+    const scope = await mountComposable(() => FileViewer.setup(props, { emit() {} }));
+    try {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(markUrls.length, 0, 'unpaired PDF must not request the annotated PDF');
+        assert.equal(scope.result.previewUrl?.value, 'http://localhost/plain.pdf?inline=1');
+
+        // The router swaps in the grouped file object (same id, now annotated) on refresh.
+        fileRef.value = { ...fileRef.value, isPdfMarked: true, pdfMarkFileId: '2' };
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(markUrls.length, 1, 'annotated pairing must reload the preview');
+        assert.equal(scope.result.previewUrl?.value, 'http://localhost/annotated.pdf?inline=1');
+    } finally {
+        scope.unmount();
+        globalThis.fetch = origFetch;
+        globalThis.window = origWindow;
+        await logout({ reload: false });
+    }
 });
 
 test('FileBrowserPanel.js: move and delete paired PDFs as a unit', async () => {
