@@ -481,8 +481,7 @@ export default {
                 if (seq !== activeLoadSeq) return;
                 console.error('Failed to load file content:', e);
                 error.value =
-                    category === 'note' ||
-                    (category === 'pdf' && Boolean(props.file.isPdfMarked))
+                    category === 'note' || (category === 'pdf' && Boolean(props.file.isPdfMarked))
                         ? 'Failed to load document preview or insights.'
                         : `Failed to load file preview: ${getErrorMessage(e)}`;
             } finally {
@@ -594,12 +593,17 @@ export default {
         });
 
         watch(
-            () => [props.file?.id, fileCategory.value],
-            ([newId, newCategory], [oldId, oldCategory]) => {
+            () => [props.file?.id, fileCategory.value, props.file?.isPdfMarked],
+            ([newId, newCategory, newPdfMarked], [oldId, oldCategory, oldPdfMarked]) => {
                 if (newId !== oldId) {
                     isMobileSidePanelOpen.value = false;
                 }
-                if (newId && (newId !== oldId || newCategory !== oldCategory)) {
+                if (
+                    newId &&
+                    (newId !== oldId ||
+                        newCategory !== oldCategory ||
+                        Boolean(newPdfMarked) !== Boolean(oldPdfMarked))
+                ) {
                     loadFileContent();
                 }
             },
