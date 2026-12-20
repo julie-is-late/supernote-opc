@@ -52,6 +52,8 @@ export default {
         const pages = ref([]);
         /** @type {import('vue').Ref<string | null>} */
         const previewUrl = ref(null);
+        /** When true, a marked PDF previews/downloads the untouched base file instead of the merged annotated PDF. */
+        const showOriginalPdf = ref(false);
         const textContent = ref('');
         const isTextTooLarge = ref(false);
         const isLoading = ref(true);
@@ -310,13 +312,35 @@ export default {
             if (!props.file || downloading.value) return;
             downloading.value = true;
             try {
-                if (fileCategory.value === 'pdf' && props.file.isPdfMarked) {
+                if (
+                    fileCategory.value === 'pdf' &&
+                    props.file.isPdfMarked &&
+                    !showOriginalPdf.value
+                ) {
                     await downloadPdfMarkPdf(props.file.id);
                 } else {
                     await downloadFile(props.file.id);
                 }
             } catch (e) {
                 showToast(`Failed to download: ${getErrorMessage(e)}`);
+            } finally {
+                downloading.value = false;
+            }
+        };
+
+        /** Switch the marked-PDF preview between the merged annotated PDF and the untouched base PDF. */
+        const handleToggleOriginalPdf = async () => {
+            await loadFileContent({ original: !showOriginalPdf.value });
+        };
+
+        /** Download the paired binary `.pdf.mark` sidecar (backup / re-sync to another device). */
+        const handleDownloadSidecar = async () => {
+            if (!props.file || downloading.value) return;
+            downloading.value = true;
+            try {
+                await downloadFile(props.file.pdfMarkFileId);
+            } catch (e) {
+                showToast(`Failed to download sidecar: ${getErrorMessage(e)}`);
             } finally {
                 downloading.value = false;
             }
@@ -370,7 +394,14 @@ export default {
             return true;
         };
 
-        const loadFileContent = async () => {
+        /**
+         * Reload the viewer content. External callers (file switch, pairing
+         * change) pass no options and land on the annotated view; the
+         * Original/Annotated toggle re-invokes this with an explicit mode so
+         * the flag is never read-and-reset here (that would flip the mode back).
+         * @param {{ original?: boolean }} [options]
+         */
+        const loadFileContent = async ({ original = false } = {}) => {
             if (!props.file) return;
             const seq = ++activeLoadSeq;
             abortTextFetch();
@@ -379,6 +410,7 @@ export default {
             clearPendingTargetPage();
             pages.value = [];
             previewUrl.value = null;
+            showOriginalPdf.value = original;
             textContent.value = '';
             isTextTooLarge.value = false;
             transcriptPages.value = [];
@@ -413,7 +445,8 @@ export default {
                     previewUrl.value = signedUrl;
                     transcriptPages.value = transcriptData.pages;
                 } else if (category === 'pdf') {
-                    const signedUrl = props.file.isPdfMarked
+                    const useMerged = props.file.isPdfMarked && !showOriginalPdf.value;
+                    const signedUrl = useMerged
                         ? await fetchPdfMarkPdfUrl(props.file.id)
                         : await fetchDownloadUrl(props.file.id);
                     if (seq !== activeLoadSeq) return;
@@ -645,6 +678,12 @@ export default {
             error,
             downloading,
             handleDownload,
+            showOriginalPdf,
+            canToggleOriginalPdf: computed(
+                () => fileCategory.value === 'pdf' && Boolean(props.file?.isPdfMarked),
+            ),
+            handleToggleOriginalPdf,
+            handleDownloadSidecar,
             exportingPdf,
             handleExportPdf,
             isLoadingTranscript,
@@ -695,6 +734,10 @@ export default {
             :is-outline-open="isOutlineOpen"
             :show-side-panel="showSidePanel"
             :is-mobile-side-panel-open="isMobileSidePanelOpen"
+            :show-original="showOriginalPdf"
+            :can-toggle-original="canToggleOriginalPdf"
+            @toggle-original-pdf="handleToggleOriginalPdf"
+            @download-sidecar="handleDownloadSidecar"
             @close="$emit('close')"
             @prev-page="prevPage"
             @next-page="nextPage"

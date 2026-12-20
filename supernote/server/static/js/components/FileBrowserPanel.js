@@ -452,10 +452,7 @@ export default {
                     if (!file.pdfMarkFileId) {
                         throw new Error('Paired PDF is missing its mark file ID.');
                     }
-                    await props.deletePdfMarkPair(
-                        file.id,
-                        file.pdfMarkFileId,
-                    );
+                    await props.deletePdfMarkPair(file.id, file.pdfMarkFileId);
                 }
                 const unpairedIds = selectedFiles
                     .filter((file) => !file.isPdfMarked)
@@ -494,11 +491,7 @@ export default {
                     if (!file.pdfMarkFileId) {
                         throw new Error('Paired PDF is missing its mark file ID.');
                     }
-                    await props.movePdfMarkPair(
-                        file.id,
-                        file.pdfMarkFileId,
-                        targetDirId,
-                    );
+                    await props.movePdfMarkPair(file.id, file.pdfMarkFileId, targetDirId);
                 }
                 const unpairedIds = selectedFiles
                     .filter((file) => !file.isPdfMarked)
@@ -534,10 +527,7 @@ export default {
             if (!itemToRename.value || isRenamingItem.value) return;
             isRenamingItem.value = true;
             try {
-                if (
-                    itemToRename.value.isPdfMarked &&
-                    !newName.toLowerCase().endsWith('.pdf')
-                ) {
+                if (itemToRename.value.isPdfMarked && !newName.toLowerCase().endsWith('.pdf')) {
                     throw new Error('An annotated PDF must keep its .pdf extension.');
                 }
                 await props.renameItem(itemToRename.value, newName);
