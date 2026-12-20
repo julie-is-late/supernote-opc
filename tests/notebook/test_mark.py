@@ -10,10 +10,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 from PIL import Image, ImageChops
 
-from supernote.notebook import exceptions
+from supernote.notebook import color, exceptions
 from supernote.notebook.mark import MarkHighlight, load_mark_sidecar
 
 TEST_DATA_DIR = Path(__file__).parent.parent / "testdata"
@@ -21,6 +22,9 @@ BAD_JULIE_HIGHLIGHTINFO_MARK = (
     TEST_DATA_DIR / "bad_julie" / "highlightinfo test.pdf.mark"
 )
 BAD_JULIE_DOCUMENT_MARK = TEST_DATA_DIR / "bad_julie" / "test-document.pdf.mark"
+BAD_JULIE_WHITE_IMAGE_MARK = (
+    TEST_DATA_DIR / "bad_julie" / "test white image alpha.pdf.mark"
+)
 NELINORY_MARK = TEST_DATA_DIR / "nelinory" / "A5X_TestNote.pdf.mark"
 NELINORY_NOTE = TEST_DATA_DIR / "nelinory" / "A5X_TestNote_2.11.26.note"
 SCHAEFER_MARK = TEST_DATA_DIR / "schaefer-dev" / "garmin_connect_20260016.pdf.mark"
@@ -92,6 +96,31 @@ def test_ink_image_extracts_raster_with_requested_size() -> None:
     # The fixture carries real annotation ink, so not every pixel is white.
     white = Image.new("RGB", image.size, "white")
     assert ImageChops.difference(image, white).getbbox() is not None
+
+
+def test_white_ink_mask_covers_device_white_stroke_pixels() -> None:
+    """The white-ink mask marks exactly the palette-white pixels of the ink raster."""
+    sidecar = load_mark_sidecar(BAD_JULIE_WHITE_IMAGE_MARK)
+    page = sidecar.page(0)
+
+    mask = page.white_ink_mask()
+    assert mask.dtype == bool
+    assert mask.shape == (1872, 1404)
+    assert mask.any()
+
+    ink_array = np.asarray(page.ink_image())
+    white_pixels = (ink_array == color.DEFAULT_COLORPALETTE.white).all(axis=2)
+    assert int(white_pixels.sum()) > 0
+    assert bool((mask == white_pixels).all())
+
+
+def test_white_ink_mask_is_empty_for_pages_without_white_marker() -> None:
+    """Pages with no device white-marker strokes produce an all-False mask."""
+    sidecar = load_mark_sidecar(BAD_JULIE_HIGHLIGHTINFO_MARK)
+
+    mask = sidecar.page(0).white_ink_mask(size=(351, 468))
+    assert mask.shape == (468, 351)
+    assert not mask.any()
 
 
 def test_pages_view_matches_notebook_pages() -> None:

@@ -114,6 +114,7 @@ class ProcessorService:
         concurrency: int = 2,
         page_concurrency: int = DEFAULT_PAGE_CONCURRENCY,
         *,
+        enable_pdf_processing: bool = True,
         enable_image_processing: bool = True,
         image_include_patterns: Sequence[str] = (),
         image_exclude_patterns: Sequence[str] = DEFAULT_IMAGE_EXCLUDE_PATTERNS,
@@ -124,6 +125,7 @@ class ProcessorService:
         self.coordination_service = coordination_service
         self.concurrency = concurrency
         self.page_concurrency = page_concurrency
+        self.enable_pdf_processing = enable_pdf_processing
         self.enable_image_processing = enable_image_processing
         self.image_include_patterns = tuple(image_include_patterns)
         self.image_exclude_patterns = tuple(image_exclude_patterns)
@@ -324,9 +326,10 @@ class ProcessorService:
         await asyncio.gather(*self.workers, return_exceptions=True)
 
     def _should_process_file_path(self, file_path: str) -> bool:
-        """Return True when `file_path` is a `.note` file or an allowed standalone image."""
+        """Return True when `file_path` is a `.note` file or an allowed standalone image/PDF."""
         return should_process_file_path(
             file_path,
+            enable_pdf_processing=self.enable_pdf_processing,
             enable_image_processing=self.enable_image_processing,
             image_include_patterns=self.image_include_patterns,
             image_exclude_patterns=self.image_exclude_patterns,
@@ -544,6 +547,7 @@ class ProcessorService:
             self.session_manager,
             self.file_service,
             self.task_graph,
+            enable_pdf_processing=self.enable_pdf_processing,
             enable_image_processing=self.enable_image_processing,
             image_include_patterns=self.image_include_patterns,
             image_exclude_patterns=self.image_exclude_patterns,
@@ -700,6 +704,7 @@ class ProcessorService:
             task_type,
             file_id=file_id,
             cascade=cascade,
+            enable_pdf_processing=self.enable_pdf_processing,
             enable_image_processing=self.enable_image_processing,
             image_include_patterns=self.image_include_patterns,
             image_exclude_patterns=self.image_exclude_patterns,

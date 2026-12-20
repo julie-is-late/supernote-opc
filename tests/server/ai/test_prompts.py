@@ -192,8 +192,8 @@ def test_format_summary_prompt_pdf_type_uses_pdf_guidance() -> None:
     prompt = format_summary_prompt("Page content", custom_type="pdf")
 
     assert "Annotated PDF Summary" in prompt
-    assert "Lead with the reader's emphasis" in prompt
-    assert "Document text is context" in prompt
+    assert "summarizing the reader's annotations of a document" in prompt
+    assert "DO NOT produce a generic abstract" in prompt
 
 
 def test_format_ocr_prompt_routes_by_page_style_when_filename_has_no_custom_prompt(

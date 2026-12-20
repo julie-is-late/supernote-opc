@@ -139,3 +139,78 @@ async def test_paired_pdf_runs_through_page_processing_stages(
         assert image.format == "PNG"
         assert image.width > 0
         assert image.height > 0
+
+
+async def test_unpaired_pdf_renders_plain_page_previews(
+    session_manager: DatabaseSessionManager,
+    blob_storage: BlobStorage,
+    file_service: FileService,
+    user_service: UserService,
+    test_user_id: int,
+) -> None:
+    """Verify plain PDFs hash, sync metadata, and render first-page PNGs without a sidecar."""
+    from supernote.models.base import TaskType
+
+    file_id = 9401
+    pdf_key = "processor_pdf_plain_9401.pdf"
+    pdf_buffer = BytesIO()
+    canvas = Canvas(pdf_buffer, pagesize=(612, 792))
+    canvas.drawString(72, 720, "Unpaired PDF page")
+    canvas.save()
+    await blob_storage.put(USER_DATA_BUCKET, pdf_key, pdf_buffer.getvalue())
+
+    async with session_manager.session() as session:
+        session.add(
+            UserFileDO(
+                id=file_id,
+                user_id=test_user_id,
+                directory_id=0,
+                file_name="Solo.pdf",
+                is_folder="N",
+                storage_key=pdf_key,
+                md5="plain-pdf-md5",
+            )
+        )
+        await session.commit()
+
+    processor = ProcessorService(
+        event_bus=LocalEventBus(),
+        session_manager=session_manager,
+        file_service=file_service,
+    )
+    processor.set_modules(
+        [
+            PageHashingModule(file_service),
+            NoteMetadataModule(file_service),
+            PngConversionModule(file_service),
+        ]
+    )
+
+    assert await processor.process_file(
+        file_id,
+        user_id=test_user_id,
+        task_types={TaskType.PAGE_HASHING, TaskType.NOTE_METADATA},
+    )
+    assert await processor.process_file(
+        file_id,
+        user_id=test_user_id,
+        task_types={TaskType.PNG_CONVERSION},
+        page_indices={0},
+    )
+
+    async with session_manager.session() as session:
+        page = (
+            await session.execute(
+                select(NotePageContentDO).where(
+                    NotePageContentDO.file_id == file_id,
+                    NotePageContentDO.page_index == 0,
+                )
+            )
+        ).scalar_one()
+    assert page.page_id == "pdf1"
+
+    png_bytes = await blob_storage.get_bytes(CACHE_BUCKET, get_page_png_path(file_id, "pdf1"))
+    with Image.open(BytesIO(png_bytes)) as image:
+        assert image.format == "PNG"
+        assert image.width > 0
+        assert image.height > 0

@@ -9,10 +9,13 @@ Nothing in this pipeline is required. Unchanged and blank pages are skipped auto
 When a PDF and its same-folder `document.pdf.mark` sidecar are synced, the server composes each PDF page with its Supernote ink and highlight/underline annotations for the normal OCR, transcript, summary, embedding, and search pipeline. The pair is treated as one document end to end:
 
 - **Paired processing**: A changed PDF or mark sidecar refreshes the paired pages. Unpaired files are skipped—neither a lone PDF nor a lone `.pdf.mark` sidecar enters the pipeline on its own, so there are no orphan transcripts. OCR requires a configured vision model.
+- **Opt-in AI processing**: Because OCR and summarizing whole documents can be expensive, background AI processing of PDFs is off by default and independent from `.note` processing. Enable it with `enable_pdf_processing: true` under the `processor:` block (or via admin component settings); a server restart is required. Merged annotated-PDF viewing and first-page thumbnails in the file browser work either way.
 - **One entry in the Web UI**: Paired files appear as a single file card (badged **Annotated PDF**), and the viewer previews the merged PDF-with-annotations render. Rename, move, and delete act on both files at once so the pair never gets orphaned.
 - **Prompt routing**: Annotated pairs route through the built-in `pdf/` OCR and summary prompts (see [Customizing prompts by filename or stationery](#customizing-prompts-by-filename-or-stationery) and [Annotated PDF summaries](#annotated-pdf-summaries) below).
 
 To download a merged copy, call `POST /api/file/pdf/mark/to/pdf` with `{"id": <file_id>}`. The response contains a signed URL at `/api/oss/pdf-mark/{file_id}`. The original PDF remains the bottom layer in the export, preserving its selectable embedded text; Supernote annotations are rasterized above it. This export requires the matching `.pdf.mark` sidecar.
+
+Ink is composited as translucent multiply-style ink over the PDF, so gray strokes tint the document beneath them like a highlighter. Device white marker is the exception: it is tracked separately and painted back as opaque white, covering the underlying content just like it does on the device (the decoder marks white-stroke pixels at native resolution via `MarkPage.white_ink_mask`).
 
 <p align="center">
   <img src="../static-assets/web-notebook-viewer.png" alt="Handwritten Notebook Viewer side-by-side with AI Markdown OCR Transcript" width="840">

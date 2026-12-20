@@ -325,3 +325,93 @@ async def test_oss_render_downloads_return_404_when_not_cached(
     signed_path = await url_signer.sign(path, user="test@example.com", single_use=False)
     resp = await client.get(signed_path)
     assert resp.status == 404
+
+
+async def test_extended_note_cover_supports_pdf_files(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    extended_client: ExtendedClient,
+    session_manager: DatabaseSessionManager,
+    test_user_id: int,
+) -> None:
+    """Verify the cover endpoint renders first pages for plain and paired PDFs."""
+    assert client.app is not None
+
+    def _pdf_bytes(text: str) -> bytes:
+        output = io.BytesIO()
+        canvas = Canvas(output, pagesize=(612, 792))
+        canvas.drawString(72, 720, text)
+        canvas.save()
+        return output.getvalue()
+
+    # Plain (unpaired) PDF cover renders without a `.pdf.mark` sidecar.
+    plain_id = 9301
+    plain_key = f"conversion_http_{plain_id}.pdf"
+    await client.app[BLOB_STORAGE_KEY].put(
+        USER_DATA_BUCKET, plain_key, _pdf_bytes("Plain cover page")
+    )
+
+    # Paired PDF cover renders the annotated composite first page.
+    paired_id = 9302
+    paired_key = f"conversion_http_{paired_id}.pdf"
+    mark_key = f"conversion_http_{paired_id}.pdf.mark"
+    await client.app[BLOB_STORAGE_KEY].put(
+        USER_DATA_BUCKET, paired_key, _pdf_bytes("Annotated cover page")
+    )
+    mark_path = Path("tests/testdata/nelinory/A5X_TestNote.pdf.mark")
+    await client.app[BLOB_STORAGE_KEY].put(
+        USER_DATA_BUCKET, mark_key, mark_path.read_bytes()
+    )
+
+    async with session_manager.session() as session:
+        session.add_all(
+            [
+                UserFileDO(
+                    id=plain_id,
+                    user_id=test_user_id,
+                    directory_id=0,
+                    file_name="PlainCover.pdf",
+                    is_folder="N",
+                    storage_key=plain_key,
+                    md5=f"pdf_{plain_id}",
+                ),
+                UserFileDO(
+                    id=paired_id,
+                    user_id=test_user_id,
+                    directory_id=0,
+                    file_name="PairedCover.pdf",
+                    is_folder="N",
+                    storage_key=paired_key,
+                    md5=f"pdf_{paired_id}",
+                ),
+                UserFileDO(
+                    id=paired_id + 1,
+                    user_id=test_user_id,
+                    directory_id=0,
+                    file_name="PairedCover.pdf.mark",
+                    is_folder="N",
+                    storage_key=mark_key,
+                    md5=f"mark_{paired_id}",
+                ),
+            ]
+        )
+        await session.commit()
+
+    for file_id in (plain_id, paired_id):
+        cover_vo = await extended_client.get_note_cover(file_id=file_id)
+        assert cover_vo.success is True
+        assert cover_vo.url is not None
+        assert f"/api/oss/png/{file_id}/0?" in cover_vo.url
+
+        rel_url = "/" + cover_vo.url.split("/", 3)[3]
+        png_resp = await client.get(rel_url)
+        assert png_resp.status == 200
+        assert (await png_resp.read()).startswith(b"\x89PNG")
+
+    # The plain PDF still resolves through the MCP page-image helper without a sidecar.
+    conversion_service = client.app[CONVERSION_SERVICE_KEY]
+    page_image = await conversion_service.get_page_image(
+        user_id=test_user_id, file_id=plain_id, page_index=0
+    )
+    assert page_image is not None
+    assert page_image.width > 0 and page_image.height > 0

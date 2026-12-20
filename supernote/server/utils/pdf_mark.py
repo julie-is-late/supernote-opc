@@ -8,6 +8,7 @@ import math
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pypdfium2 as pdfium
@@ -260,6 +261,44 @@ def render_pdf_marked_page(
     return output.getvalue()
 
 
+def render_pdf_page(
+    pdf_path: str | Path,
+    page_index: int,
+    *,
+    max_dimension: int = PDF_MARK_MAX_DIMENSION,
+) -> bytes:
+    """Render a plain PDF page (no mark overlay) to a PNG thumbnail."""
+    with _PDFIUM_LOCK:
+        document = pdfium.PdfDocument(str(pdf_path))
+        try:
+            if len(document) > PDF_MARK_MAX_PAGES:
+                raise ValueError(
+                    f"PDF exceeds the {PDF_MARK_MAX_PAGES}-page processing limit"
+                )
+            if page_index < 0 or page_index >= len(document):
+                raise ValueError(
+                    f"PDF page index {page_index} is outside 0..{len(document) - 1}"
+                )
+            pdf_page = document[page_index]
+            try:
+                page_width, page_height = map(float, pdf_page.get_size())
+                _validate_page_dimensions(page_width, page_height, page_index)
+                scale = max_dimension / max(page_width, page_height)
+                bitmap = pdf_page.render(scale=scale)  # pyright: ignore[reportArgumentType]
+                try:
+                    image = bitmap.to_pil().convert("RGB")
+                finally:
+                    bitmap.close()
+            finally:
+                pdf_page.close()
+        finally:
+            document.close()
+
+    output = io.BytesIO()
+    image.save(output, format="PNG", compress_level=1)
+    return output.getvalue()
+
+
 def merge_pdf_marked_document(
     pdf_path: str | Path,
     mark_path: str | Path,
@@ -416,12 +455,38 @@ def _render_mark_overlay(
         )
 
     if mark_page_index is not None:
-        mark_rgb = sidecar.page(mark_page_index).ink_image()
+        mark_page = sidecar.page(mark_page_index)
+        mark_rgb = mark_page.ink_image()
         mark_rgba = _white_to_alpha(mark_rgb, canvas_size)
+        _punch_white_ink(mark_rgba, mark_page.white_ink_mask(), canvas_size)
         overlay = Image.alpha_composite(overlay, mark_rgba)
 
     result: Image.Image | None = None if overlay.getbbox() is None else overlay
     return result, canvas_points, page_offset, scale
+
+
+def _punch_white_ink(
+    mark_rgba: Image.Image, mask: np.ndarray[Any, Any], size: tuple[int, int]
+) -> None:
+    """Force device white-marker pixels to be opaque white in place.
+
+    `_white_to_alpha` models ink as translucency over the PDF backdrop
+    (alpha = 255 - min(rgb)), which makes exact-white strokes vanish and lets
+    the document show through. The device instead paints white marker as an
+    opaque cover. `mask` marks those pixels at native sidecar resolution; it is
+    upscaled with NEAREST so stroke edges stay crisp, then masked into RGBA in
+    place.
+    """
+    if not mask.any():
+        return
+    if tuple(mask.shape) != (size[1], size[0]):
+        resized_mask = Image.fromarray(
+            np.where(mask, 255, 0).astype(np.uint8), mode="L"
+        ).resize(size, Image.Resampling.NEAREST)
+        mask = np.asarray(resized_mask) > 127
+    rgba = np.array(mark_rgba)
+    rgba[mask] = (255, 255, 255, 255)
+    mark_rgba.paste(Image.fromarray(rgba, mode="RGBA"))
 
 
 def _white_to_alpha(image: Image.Image, size: tuple[int, int]) -> Image.Image:

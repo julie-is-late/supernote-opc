@@ -18,11 +18,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
-from . import exceptions
+from . import color, exceptions
 from .converter import ImageConverter
 from .fileformat import Notebook
+from . import utils
 from .parser import load, parse_metadata
 from .schema import FileType, SupernoteMetadata
 
@@ -68,7 +70,9 @@ class MarkPage:
     _path: Path = field(repr=False, compare=False)
     _policy: str = field(repr=False, compare=False)
 
-    def ink_image(self, size: tuple[int, int] | None = None) -> Image.Image:
+    def ink_image(
+        self, size: tuple[int, int] | None = None
+    ) -> Image.Image:
         """Return this page's handwritten ink as an RGB `Image`.
 
         When ``size`` is given, the raster is resized (LANCZOS) to it first.
@@ -84,6 +88,99 @@ class MarkPage:
         if size is not None:
             image = image.resize(size, Image.Resampling.LANCZOS)
         return image.convert("RGB")
+
+    def white_ink_mask(
+        self, size: tuple[int, int] | None = None
+    ) -> "np.ndarray":
+        """Return a boolean mask of pixels drawn with the device's white ink.
+
+        The device encodes white marker strokes as a distinct color code that the
+        notebook decoder maps to ``palette.white`` (grayscale value 254), one step
+        away from the transparent/background value (255). The flattened RGB ink
+        image cannot distinguish them reliably after resampling, so this mask is
+        built from the decoded pre-flatten layer raster at native resolution where
+        the exact white value is preserved.
+
+        When ``size`` is given, the native-resolution mask is resized (LANCZOS) to
+        it and re-thresholded at 50% coverage, preserving binary semantics.
+        """
+        with self._path.open("rb") as stream:
+            notebook = load(
+                stream,
+                metadata=self._notebook.metadata,
+                policy=self._policy,
+                page_number=self.page_number,
+            )
+        mask = _decode_white_ink_mask(notebook, self.page_number)
+        if size is not None and mask.shape != (size[1], size[0]):
+            resized = Image.fromarray((mask * 255).astype(np.uint8), mode="L").resize(
+                size, Image.Resampling.LANCZOS
+            )
+            mask = np.asarray(resized) >= 128
+        return mask
+
+
+def _decode_white_ink_mask(
+    notebook: Notebook, page_number: int
+) -> np.ndarray[Any, Any]:
+    """Decode a sidecar page and mark every pixel drawn with palette white ink.
+
+    Only 8-bit single-channel layer bitmaps can carry the exact white/background
+    distinction; higher-depth decodes (RGB/PNG/etc.) fold white into the backdrop
+    already, so they contribute an all-False mask rather than guessing.
+    """
+    page = utils.WorkaroundPageWrapper.from_page(notebook.page(page_number))
+    converter = ImageConverter(notebook)
+    palette = color.DEFAULT_COLORPALETTE
+    horizontal = page.is_horizontal()
+
+    layers_by_name = {
+        str(layer.name): layer for layer in page.layers if layer.name is not None
+    }
+    mask: "np.ndarray[Any, Any] | None" = None
+    binary_sources: list[tuple[Any, bytes]] = []
+    if page.is_layer_supported():
+        visibility = converter._get_layer_visibility(page)
+        for layer_name in reversed(page.layer_order):
+            if not converter._is_layer_visible(  # type: ignore[no-untyped-call]
+                layer_name, visibility
+            ):
+                continue
+            layer = layers_by_name.get(layer_name)
+            if layer is None or layer.content is None:
+                continue
+            binary_sources.append((layer, layer.content))
+    elif page.content is not None:
+        binary_sources.append((page, page.content))
+
+    for target, binary in binary_sources:
+        try:
+            decoder = converter.find_decoder(
+                target, default_protocol="RATTA_RLE"
+            )
+            bitmap, size, bits_per_pixel = decoder.decode(
+                binary,
+                notebook.width,
+                notebook.height,
+                palette=palette,
+                horizontal=horizontal,
+            )
+        except exceptions.DecoderException:
+            continue
+        if bits_per_pixel != 8:
+            continue
+        raster = np.frombuffer(bitmap, dtype=np.uint8).reshape(
+            size[1], size[0]
+        )
+        layer_mask = raster == palette.white
+        mask = layer_mask if mask is None else (mask | layer_mask)
+
+    if mask is None:
+        page_width, page_height = notebook.width, notebook.height
+        if horizontal:
+            page_height, page_width = page_width, page_height
+        return np.zeros((page_height, page_width), dtype=bool)
+    return mask
 
 
 @dataclass(frozen=True)

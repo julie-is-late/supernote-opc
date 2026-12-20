@@ -52,6 +52,8 @@ from supernote.server.utils.pdf_mark import (
     pdf_mark_page_identities,
 )
 
+from ..processor.page_hashing import pdf_plain_page_identities
+
 __all__ = [
     "NoteMetadataModule",
     "async_setup_processor",
@@ -278,14 +280,20 @@ class NoteMetadataModule(ProcessorModule):
                 user_id=user_id,
             )
             if pair is None:
-                logger.info(f"Skipping unpaired PDF metadata file_id={file_id}")
-                return
-            page_identities = await asyncio.to_thread(
-                pdf_mark_page_identities,
-                pair.pdf_path,
-                pdf_md5=pair.pdf_md5,
-                mark_md5=pair.mark_md5,
-            )
+                # Unpaired PDFs still sync minimal synthetic metadata so page
+                # previews and thumbnails can resolve a page identity.
+                page_identities = await asyncio.to_thread(
+                    pdf_plain_page_identities,
+                    str(abs_path),
+                    pdf_md5=user_file.md5 or user_file.storage_key or "",
+                )
+            else:
+                page_identities = await asyncio.to_thread(
+                    pdf_mark_page_identities,
+                    pair.pdf_path,
+                    pdf_md5=pair.pdf_md5,
+                    mark_md5=pair.mark_md5,
+                )
             await self._sync_pdf_metadata(
                 session_manager,
                 user_id=user_id,

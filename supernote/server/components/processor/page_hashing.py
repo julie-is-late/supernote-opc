@@ -10,11 +10,14 @@ See `supernote.guides.note_processing_design`.
 """
 
 import asyncio
+import hashlib
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 
+from pypdf import PdfReader
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
@@ -35,6 +38,7 @@ from supernote.server.utils.hashing import get_md5_hash
 from supernote.server.utils.image import STANDALONE_IMAGE_PAGE_ID, is_image_filename
 from supernote.server.utils.paths import get_page_png_path, is_valid_page_id
 from supernote.server.utils.pdf_mark import (
+    _validate_pdf_reader,
     get_pdf_mark_files,
     is_pdf_filename,
     pdf_mark_page_identities,
@@ -59,6 +63,26 @@ class _PageDiffCounts:
     moved_pages: tuple[str, ...] = ()
     deleted_pages: tuple[str, ...] = ()
     deleted_page_texts: tuple[tuple[str, str], ...] = ()
+
+
+def pdf_plain_page_identities(
+    pdf_path: str | Path,
+    *,
+    pdf_md5: str,
+) -> list[tuple[str, str]]:
+    """Return stable synthetic page IDs for a plain (unpaired) PDF revision."""
+    reader = PdfReader(pdf_path, strict=False)
+    _validate_pdf_reader(reader)
+    return [
+        (
+            f"pdf{page_index + 1}",
+            hashlib.md5(
+                pdf_md5.encode() + b":" + str(page_index).encode(),
+                usedforsecurity=False,
+            ).hexdigest(),
+        )
+        for page_index in range(len(reader.pages))
+    ]
 
 
 def _extract_page_identities(path: str) -> list[tuple[str, str]]:
@@ -210,17 +234,26 @@ class PageHashingModule(ProcessorModule):
                 user_id=user_id,
             )
             if pair is None:
-                logger.info(f"Skipping unpaired PDF file_id={file_id}")
-                return
-            page_identities = await loop.run_in_executor(
-                None,
-                partial(
-                    pdf_mark_page_identities,
-                    pair.pdf_path,
-                    pdf_md5=pair.pdf_md5,
-                    mark_md5=pair.mark_md5,
-                ),
-            )
+                # Plain (unpaired) PDFs still need page identities so first-page
+                # thumbnails and page previews work without a `.pdf.mark` sidecar.
+                page_identities = await loop.run_in_executor(
+                    None,
+                    partial(
+                        pdf_plain_page_identities,
+                        str(abs_path),
+                        pdf_md5=file_md5 or storage_key,
+                    ),
+                )
+            else:
+                page_identities = await loop.run_in_executor(
+                    None,
+                    partial(
+                        pdf_mark_page_identities,
+                        pair.pdf_path,
+                        pdf_md5=pair.pdf_md5,
+                        mark_md5=pair.mark_md5,
+                    ),
+                )
         else:
             page_identities = await loop.run_in_executor(
                 None,

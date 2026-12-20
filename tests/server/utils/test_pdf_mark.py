@@ -10,6 +10,7 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 import pypdfium2 as pdfium
 import pytest
 from PIL import Image, ImageDraw
@@ -27,6 +28,7 @@ from supernote.server.utils.pdf_mark import (
     merge_pdf_marked_document,
     pdf_mark_page_identities,
     render_pdf_marked_page,
+    render_pdf_page,
 )
 
 MARK_PATH = Path("tests/testdata/nelinory/A5X_TestNote.pdf.mark")
@@ -147,6 +149,38 @@ def test_gray_ink_overlay_preserves_marker_tone() -> None:
     composite = Image.alpha_composite(Image.new("RGBA", (1, 1), "white"), overlay)
 
     assert composite.getpixel((0, 0)) == (127, 127, 127, 255)
+
+
+def test_white_marker_pixels_stay_opaque_over_dark_pdf_content() -> None:
+    """Device white marker covers the PDF instead of being stripped to transparency."""
+    pdf_path = Path("tests/testdata/bad_julie/test white image alpha.pdf")
+    mark_path = pdf_path.with_name(f"{pdf_path.name}.mark")
+    sidecar = load_mark_sidecar(mark_path)
+    assert sidecar.page(0).white_ink_mask().any()
+
+    with Image.open(
+        BytesIO(render_pdf_marked_page(pdf_path, mark_path, 0, max_dimension=512))
+    ).convert("RGB") as image:
+        mask = np.asarray(sidecar.page(0).white_ink_mask())
+        resized_mask = Image.fromarray(
+            np.where(mask, 255, 0).astype(np.uint8), "L"
+        ).resize(image.size, Image.Resampling.NEAREST)
+        stroke_pixels = np.asarray(resized_mask) > 127
+        assert stroke_pixels.any()
+
+        # The PDF page underneath carries dark text; a stripped overlay would let
+        # that darkness bleed through the white strokes.
+        plain_page = np.asarray(
+            Image.open(BytesIO(render_pdf_page(pdf_path, 0, max_dimension=512)))
+        )
+        assert (plain_page.min(axis=2) < 100).any()
+
+        rgb = np.asarray(image, dtype=np.int32)
+        dark_through_strokes = int((stroke_pixels & (rgb.min(axis=2) < 200)).sum())
+        # A couple of percent of stroke pixels are antialiased edge fringes.
+        assert dark_through_strokes / int(stroke_pixels.sum()) < 0.02, (
+            "white marker strokes are letting the PDF background show through"
+        )
 
 
 def _load_mark_notebook(mark_path: Path) -> Notebook:
@@ -453,3 +487,23 @@ def test_highlight_band_is_light_tint_over_white(tmp_path: Path) -> None:
     # A point just outside the band (still blank page) stays plain white.
     outside = rendered.getpixel((rendered.width // 2, int(120 / 792 * rendered.height)))
     assert outside == (255, 255, 255), "area outside the highlight must stay white"
+
+
+def test_render_pdf_page_renders_plain_thumbnail(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "plain.pdf"
+    pdf_path.write_bytes(_make_pdf())
+
+    image_bytes = render_pdf_page(pdf_path, 0, max_dimension=512)
+
+    with Image.open(BytesIO(image_bytes)) as image:
+        assert image.format == "PNG"
+        assert max(image.size) <= 512
+        assert image.getbbox() is not None
+
+
+def test_render_pdf_page_rejects_out_of_range_index(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "plain.pdf"
+    pdf_path.write_bytes(_make_pdf())
+
+    with pytest.raises(ValueError):
+        render_pdf_page(pdf_path, 99, max_dimension=512)

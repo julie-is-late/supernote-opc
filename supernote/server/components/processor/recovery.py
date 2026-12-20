@@ -33,7 +33,7 @@ from supernote.server.utils.image import (
     is_indexable_image_path,
 )
 
-from .base import ProcessorWorkItem, TaskGraph, TaskScope
+from .base import ProcessorModule, ProcessorWorkItem, TaskGraph, TaskScope
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +49,12 @@ _IMAGE_NAME_SUFFIX_PATTERNS: tuple[str, ...] = (
 )
 
 
-def processable_name_filter(enable_image_processing: bool) -> ColumnElement[bool]:
-    """Match notes, paired PDFs, and (when enabled) standalone image filenames."""
+def processable_name_filter(
+    enable_image_processing: bool,
+    *,
+    include_pdfs: bool = True,
+) -> ColumnElement[bool]:
+    """Match notes, paired PDFs (when enabled), and standalone image filenames."""
     mark_file = aliased(UserFileDO)
     paired_mark_exists = select(mark_file.id).where(
         mark_file.user_id == UserFileDO.user_id,
@@ -60,12 +64,13 @@ def processable_name_filter(enable_image_processing: bool) -> ColumnElement[bool
         mark_file.is_folder == "N",
     )
     filters: list[ColumnElement[bool]] = [UserFileDO.file_name.ilike("%.note")]
-    filters.append(
-        and_(
-            UserFileDO.file_name.ilike("%.pdf"),
-            paired_mark_exists.correlate(UserFileDO).exists(),
+    if include_pdfs:
+        filters.append(
+            and_(
+                UserFileDO.file_name.ilike("%.pdf"),
+                paired_mark_exists.correlate(UserFileDO).exists(),
+            )
         )
-    )
     if enable_image_processing:
         filters.extend(
             UserFileDO.file_name.ilike(pattern)
@@ -77,12 +82,16 @@ def processable_name_filter(enable_image_processing: bool) -> ColumnElement[bool
 def should_process_file_path(
     file_path: str,
     *,
+    enable_pdf_processing: bool = True,
     enable_image_processing: bool = True,
     image_include_patterns: Sequence[str] = (),
     image_exclude_patterns: Sequence[str] = DEFAULT_IMAGE_EXCLUDE_PATTERNS,
 ) -> bool:
-    """Return True for notes, paired PDFs, and allowed standalone images."""
-    if file_path.lower().endswith((".note", ".pdf")):
+    """Return True for notes, allowed PDFs, and allowed standalone images."""
+    lowered_path = file_path.lower()
+    if lowered_path.endswith(".note"):
+        return True
+    if lowered_path.endswith(".pdf") and enable_pdf_processing:
         return True
     return is_indexable_image_path(
         file_path,
@@ -153,8 +162,58 @@ async def find_stalled_work_items(
     )
 
 
+def _image_name_condition() -> ColumnElement[bool]:
+    """Match standalone raster image filenames."""
+    return or_(
+        *(UserFileDO.file_name.ilike(pattern) for pattern in _IMAGE_NAME_SUFFIX_PATTERNS)
+    )
+
+
+def _paired_pdf_sidecar_exists() -> ColumnElement[bool]:
+    """Return an EXISTS predicate matching a same-directory `.pdf.mark` sidecar."""
+    mark_file = aliased(UserFileDO)
+    return (
+        select(mark_file.id)
+        .where(
+            mark_file.user_id == UserFileDO.user_id,
+            mark_file.directory_id == UserFileDO.directory_id,
+            mark_file.file_name == UserFileDO.file_name + ".mark",
+            mark_file.is_active == "Y",
+            mark_file.is_folder == "N",
+        )
+        .correlate(UserFileDO)
+        .exists()
+    )
+
+
+def _module_kind_inclusion(
+    module: ProcessorModule,
+    *,
+    enable_pdfs: bool,
+) -> ColumnElement[bool]:
+    """Build a name predicate matching document kinds the module actually backfills.
+
+    Notes are always processed; PDFs and standalone images are included only when
+    the module's capability flags (and the `enable_pdf_processing` toggle) allow it.
+    Paired-PDF candidates additionally require a same-directory `.pdf.mark` sidecar.
+    """
+    allowed: list[ColumnElement[bool]] = [UserFileDO.file_name.ilike("%.note")]
+    if enable_pdfs and module.supports_pdfs:
+        allowed.append(
+            and_(
+                UserFileDO.file_name.ilike("%.pdf"),
+                _paired_pdf_sidecar_exists(),
+            )
+        )
+    if module.supports_standalone_images:
+        allowed.append(_image_name_condition())
+    return or_(*allowed)
+
+
 def _build_missing_file_conditions(
     task_graph: TaskGraph,
+    *,
+    enable_pdfs: bool = True,
 ) -> list[ColumnElement[bool]]:
     """Build SQLAlchemy predicates matching files with missing or outdated tasks."""
     any_task_exists = (
@@ -167,11 +226,26 @@ def _build_missing_file_conditions(
         .correlate(UserFileDO)
         .exists()
     )
-    conditions: list[ColumnElement[bool]] = [~any_task_exists]
+    conditions: list[ColumnElement[bool]] = []
 
-    for module in task_graph.for_entity_type(TaskEntityType.FILE).modules:
+    file_modules = [
+        module
+        for module in task_graph.for_entity_type(TaskEntityType.FILE).modules
+        if task_graph.is_effectively_enabled(module.task_type)
+    ]
+    if not file_modules:
+        # No enabled FILE-scope modules means nothing would ever be processed;
+        # avoid matching every file via a bare "no tasks" baseline.
+        return conditions
+
+    for module in file_modules:
         if not task_graph.is_effectively_enabled(module.task_type):
             continue
+        # Restrict each missing-task condition to the document kinds the module
+        # actually backfills (notes always; PDFs/images gated by capability flags
+        # and the `enable_pdf_processing` toggle) so the OR across conditions does
+        # not enqueue files the module would skip.
+        kind_cond = _module_kind_inclusion(module, enable_pdfs=enable_pdfs)
         if module.scope == TaskScope.FILE:
             task_exists = select(SystemTaskDO.id).where(
                 SystemTaskDO.user_id == UserFileDO.user_id,
@@ -182,14 +256,10 @@ def _build_missing_file_conditions(
             )
             if module.version is not None:
                 task_exists = task_exists.where(SystemTaskDO.data == module.version)
-            missing_cond: ColumnElement[bool] = ~task_exists.correlate(
-                UserFileDO
-            ).exists()
-            if not module.supports_standalone_images:
-                missing_cond = and_(
-                    processable_name_filter(False),
-                    missing_cond,
-                )
+            missing_cond: ColumnElement[bool] = and_(
+                kind_cond,
+                ~task_exists.correlate(UserFileDO).exists(),
+            )
             conditions.append(missing_cond)
         else:
             page_task_exists = select(SystemTaskDO.id).where(
@@ -213,12 +283,7 @@ def _build_missing_file_conditions(
                 .correlate(UserFileDO)
                 .exists()
             )
-            if not module.supports_standalone_images:
-                page_missing_exists = and_(
-                    processable_name_filter(False),
-                    page_missing_exists,
-                )
-            conditions.append(page_missing_exists)
+            conditions.append(and_(kind_cond, page_missing_exists))
 
     return conditions
 
@@ -228,18 +293,25 @@ async def find_missing_file_work_items(
     file_service: FileService,
     task_graph: TaskGraph,
     *,
+    enable_pdf_processing: bool = True,
     enable_image_processing: bool = True,
     image_include_patterns: Sequence[str] = (),
     image_exclude_patterns: Sequence[str] = DEFAULT_IMAGE_EXCLUDE_PATTERNS,
     user_id: int | None = None,
 ) -> list[ProcessorWorkItem]:
-    """Find active `.note` or allowed image files with missing or outdated tasks."""
-    conditions = _build_missing_file_conditions(task_graph)
+    """Find active notes or allowed PDF/image files with missing or outdated tasks."""
+    conditions = _build_missing_file_conditions(
+        task_graph,
+        enable_pdfs=enable_pdf_processing,
+    )
     async with session_manager.session() as session:
         stmt = (
             select(UserFileDO.id, UserFileDO.user_id, UserFileDO.file_name)
             .where(
-                processable_name_filter(enable_image_processing),
+                processable_name_filter(
+                    enable_image_processing,
+                    include_pdfs=enable_pdf_processing,
+                ),
                 UserFileDO.is_active == "Y",
                 UserFileDO.is_folder == "N",
             )
@@ -255,6 +327,7 @@ async def find_missing_file_work_items(
             full_path = await file_service.get_full_path_by_node(uid, file_id)
             if not should_process_file_path(
                 full_path,
+                enable_pdf_processing=enable_pdf_processing,
                 enable_image_processing=enable_image_processing,
                 image_include_patterns=image_include_patterns,
                 image_exclude_patterns=image_exclude_patterns,

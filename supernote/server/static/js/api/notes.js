@@ -191,7 +191,7 @@ export async function downloadPdfMarkPdf(fileId) {
 }
 
 /**
- * Fetch a lightweight single-page cover preview URL (page 0) for a notebook.
+ * Fetch a lightweight single-page cover preview URL (page 0) for a notebook or PDF.
  * @param {string | number} fileId
  * @returns {Promise<string | null>}
  */

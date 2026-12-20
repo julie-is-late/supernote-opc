@@ -41,6 +41,7 @@ from supernote.server.utils.pdf_mark import (
     get_pdf_mark_files,
     is_pdf_filename,
     render_pdf_marked_page,
+    render_pdf_page,
 )
 
 from .service import CONVERSION_SERVICE_KEY
@@ -220,19 +221,22 @@ class PngConversionModule(ProcessorModule):
                     user_id=user_id,
                 )
                 if pair is None:
-                    logger.info(f"Skipping unpaired PDF conversion file_id={file_id}")
-                    return
-                mark_path = str(pair.mark_path)
-                pdf_path = str(pair.pdf_path)
-                png_data = await loop.run_in_executor(
-                    None,
-                    partial(
-                        render_pdf_marked_page,
-                        pdf_path,
-                        mark_path,
-                        page_index,
-                    ),
-                )
+                    png_data = await loop.run_in_executor(
+                        None,
+                        partial(render_pdf_page, str(abs_path), page_index),
+                    )
+                else:
+                    mark_path = str(pair.mark_path)
+                    pdf_path = str(pair.pdf_path)
+                    png_data = await loop.run_in_executor(
+                        None,
+                        partial(
+                            render_pdf_marked_page,
+                            pdf_path,
+                            mark_path,
+                            page_index,
+                        ),
+                    )
             else:
                 png_data = await loop.run_in_executor(
                     None, partial(_convert_helper, str(abs_path), page_index)

@@ -77,11 +77,12 @@ export default {
                 return;
             }
             const ext = fileExt.value;
-            if (ext !== 'note' && !IMAGE_EXTENSIONS.has(ext)) {
+            const isPdf = ext === 'pdf';
+            if (ext !== 'note' && ext !== 'pdf' && !IMAGE_EXTENSIONS.has(ext)) {
                 coverUrl.value = null;
                 return;
             }
-            if (ext === 'note' && !isComponentRunning('conversion')) {
+            if ((ext === 'note' || isPdf) && !isComponentRunning('conversion')) {
                 coverUrl.value = null;
                 return;
             }
@@ -90,7 +91,7 @@ export default {
             const targetId = props.file.id;
             try {
                 const resolvedUrl =
-                    ext === 'note'
+                    ext === 'note' || isPdf
                         ? await fetchNoteCover(targetId)
                         : await fetchDownloadUrl(targetId);
                 if (seq === activeCoverSeq && String(props.file?.id) === String(targetId)) {
