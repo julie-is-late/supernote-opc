@@ -159,7 +159,7 @@ async def find_paired_pdf_id_by_name(
 
 
 PDF_MARK_MAX_DIMENSION = 2048
-PDF_MARK_MAX_PAGES = 1000
+PDF_MARK_MAX_PAGES = 100  # (julie) honestly maybe still too big? I haven't tested gemma4's token limits enough
 PDF_MARK_MAX_PAGE_POINTS = 20_000
 _PDFIUM_LOCK = threading.Lock()
 
